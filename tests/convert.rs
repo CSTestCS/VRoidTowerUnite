@@ -1,0 +1,326 @@
+//! End-to-end tests on a synthetic avatar, so no third-party model has to live in the repo.
+use glam::DVec3;
+use serde_json::{Value, json};
+use vroid2tower::convert::{Model, Options, POSES, convert};
+use vroid2tower::{dae, rig_data::BONES};
+
+struct Spec {
+    v1: bool,
+    /// Grid resolution of the torso sheet: drives the vertex count.
+    grid: usize,
+    materials: usize,
+    chest: bool,
+    arm_droop: f64,
+}
+
+impl Default for Spec {
+    fn default() -> Self {
+        Spec { v1: true, grid: 6, materials: 2, chest: true, arm_droop: 0.0 }
+    }
+}
+
+const FINGERS: [&str; 5] = ["Thumb", "Index", "Middle", "Ring", "Little"];
+
+/// A VRM 1.0-style avatar facing +Z (left = +X), or the same one turned around for VRM 0.x.
+fn avatar(s: &Spec) -> Vec<u8> {
+    let mut names: Vec<(String, Option<usize>, DVec3)> = vec![];
+    let mut add = |n: &str, p: Option<usize>, at: [f64; 3]| {
+        names.push((n.to_string(), p, DVec3::from(at)));
+        names.len() - 1
+    };
+    let hips = add("hips", None, [0.0, 0.9, 0.0]);
+    let mut spine = add("spine", Some(hips), [0.0, 1.0, 0.0]);
+    if s.chest {
+        spine = add("chest", Some(spine), [0.0, 1.1, 0.0]);
+        spine = add("upperChest", Some(spine), [0.0, 1.2, 0.0]);
+    }
+    let neck = add("neck", Some(spine), [0.0, 1.35, 0.0]);
+    let head = add("head", Some(neck), [0.0, 1.43, 0.0]);
+    let hair = add("Hair_Sec", Some(head), [0.0, 1.5, -0.1]);
+    add("Hair_Sec_end", Some(hair), [0.0, 1.2, -0.12]);
+    for (side, x) in [("left", 1.0), ("right", -1.0)] {
+        let n = |b: &str| format!("{side}{b}");
+        let up = add(&n("UpperLeg"), Some(hips), [0.08 * x, 0.85, 0.0]);
+        let lo = add(&n("LowerLeg"), Some(up), [0.08 * x, 0.45, 0.01]);
+        let ft = add(&n("Foot"), Some(lo), [0.08 * x, 0.08, -0.02]);
+        add(&n("Toes"), Some(ft), [0.08 * x, 0.02, 0.09]);
+        let sh = add(&n("Shoulder"), Some(spine), [0.03 * x, 1.3, 0.0]);
+        let (sn, cs) = s.arm_droop.to_radians().sin_cos();
+        let arm = |d: f64, z: f64| [(0.12 + d * cs) * x, 1.3 - d * sn, z];
+        let ua = add(&n("UpperArm"), Some(sh), arm(0.0, 0.0));
+        let la = add(&n("LowerArm"), Some(ua), arm(0.23, 0.0));
+        let ha = add(&n("Hand"), Some(la), arm(0.45, 0.0));
+        for (i, f) in FINGERS.iter().enumerate() {
+            let z = 0.03 - 0.015 * i as f64;
+            // VRM 1.0 renamed the thumb segments.
+            let segs = if *f == "Thumb" && s.v1 { ["Metacarpal", "Proximal", "Distal"] } else { ["Proximal", "Intermediate", "Distal"] };
+            let mut p = ha;
+            for (k, g) in segs.iter().enumerate() {
+                p = add(&n(&format!("{f}{g}")), Some(p), arm(0.52 + 0.025 * k as f64, z));
+            }
+        }
+    }
+    if !s.v1 {
+        names.iter_mut().for_each(|n| n.2 = DVec3::new(-n.2.x, n.2.y, -n.2.z));
+    }
+
+    // Geometry: a small tetrahedron on every bone, plus a sheet that spans spine and head.
+    let (mut pos, mut joint, mut uv, mut tris) = (vec![], vec![], vec![], vec![]);
+    let flip = if s.v1 { 1.0 } else { -1.0 };
+    for (i, (_, _, p)) in names.iter().enumerate() {
+        let b = pos.len() as u32;
+        for d in [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]] {
+            pos.push(*p + DVec3::from(d));
+            joint.push(i);
+            uv.push([0.2 + d[0] as f32 * 10.0, 0.2 + d[1] as f32 * 10.0]);
+        }
+        tris.extend([[b, b + 2, b + 1], [b, b + 1, b + 3], [b, b + 3, b + 2], [b + 1, b + 2, b + 3]]);
+    }
+    let bone_tris = tris.len();
+    let base = pos.len() as u32;
+    let g = s.grid;
+    for y in 0..=g {
+        for x in 0..=g {
+            let (u, v) = (x as f64 / g as f64, y as f64 / g as f64);
+            let bump = (u * 9.0).sin() * (v * 7.0).cos() * 0.01;
+            pos.push(DVec3::new((u - 0.5) * 0.3 * flip, 1.0 + v * 0.6, (0.1 + bump) * flip));
+            joint.push(if v < 0.6 { spine } else { hair });
+            uv.push([u as f32, v as f32]);
+        }
+    }
+    for y in 0..g as u32 {
+        for x in 0..g as u32 {
+            let a = base + y * (g as u32 + 1) + x;
+            let b = a + g as u32 + 1;
+            tris.extend([[a, a + 1, b + 1], [a, b + 1, b]]);
+        }
+    }
+
+    let mut bin: Vec<u8> = vec![];
+    let mut views: Vec<Value> = vec![];
+    let mut accs: Vec<Value> = vec![];
+    let mut push = |data: Vec<u8>, count: usize, ct: u32, ty: &str| {
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+        bin.extend(data);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        accs.push(json!({"bufferView": views.len() - 1, "componentType": ct, "count": count, "type": ty}));
+        accs.len() - 1
+    };
+    let f32s = |v: &[f64]| v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect::<Vec<u8>>();
+    let n = pos.len();
+    let ap = push(f32s(&pos.iter().flat_map(|p| p.to_array()).collect::<Vec<_>>()), n, 5126, "VEC3");
+    let au = push(uv.iter().flatten().flat_map(|x| x.to_le_bytes()).collect(), n, 5126, "VEC2");
+    let aj = push(joint.iter().flat_map(|j| [*j as u16, 0, 0, 0]).flat_map(|x| x.to_le_bytes()).collect(), n, 5123, "VEC4");
+    // Not normalised on purpose: the converter has to fix that.
+    let aw = push(f32s(&[0.5, 0.0, 0.0, 0.0].repeat(n)), n, 5126, "VEC4");
+    let ibm: Vec<f64> = names.iter().flat_map(|n| glam::DMat4::from_translation(-n.2).to_cols_array()).collect();
+    let ab = push(f32s(&ibm), names.len(), 5126, "MAT4");
+    let mut prims = vec![];
+    let sheet = &tris[bone_tris..];
+    let per = sheet.len().div_ceil(s.materials - 1).max(1);
+    for (m, t) in std::iter::once(&tris[..bone_tris]).chain(sheet.chunks(per)).enumerate() {
+        let ai = push(t.iter().flatten().flat_map(|i| i.to_le_bytes()).collect(), t.len() * 3, 5125, "SCALAR");
+        prims.push(json!({"attributes": {"POSITION": ap, "TEXCOORD_0": au, "JOINTS_0": aj, "WEIGHTS_0": aw}, "indices": ai, "material": m}));
+    }
+    // Image: left 95% opaque, right edge fully transparent.
+    let img = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([x as u8 * 4, y as u8 * 4, 90, if x < 40 { 255 } else { 0 }]));
+    let mut png = std::io::Cursor::new(vec![]);
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    push(png.into_inner(), 0, 5121, "SCALAR");
+    accs.pop();
+    let img_view = views.len() - 1;
+
+    let world: Vec<DVec3> = names.iter().map(|n| n.2).collect();
+    let mut nodes: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, (n, p, w))| {
+            let kids: Vec<usize> = (0..names.len()).filter(|&c| names[c].1 == Some(i)).collect();
+            let mut o = json!({"name": n, "translation": (*w - p.map_or(DVec3::ZERO, |p| world[p])).to_array()});
+            if !kids.is_empty() {
+                o["children"] = json!(kids);
+            }
+            o
+        })
+        .collect();
+    nodes.push(json!({"name": "mesh", "mesh": 0, "skin": 0}));
+    let human: Vec<(usize, &str)> = names.iter().enumerate().filter(|n| !n.1.0.contains("_Sec")).map(|(i, n)| (i, n.0.as_str())).collect();
+    let ext = if s.v1 {
+        let bones: serde_json::Map<String, Value> = human.iter().map(|(i, n)| (n.to_string(), json!({"node": i}))).collect();
+        json!({"VRMC_vrm": {"specVersion": "1.0", "humanoid": {"humanBones": bones}, "meta": {"name": "Test", "authors": ["A", "B"], "modification": "prohibited"}},
+               "VRMC_springBone": {"springs": [{"joints": [{"node": hair}, {"node": hair + 1}]}]}})
+    } else {
+        let bones: Vec<Value> = human.iter().map(|(i, n)| json!({"bone": n, "node": i})).collect();
+        json!({"VRM": {"humanoid": {"humanBones": bones}, "meta": {"title": "Test", "author": "A"}, "secondaryAnimation": {"boneGroups": [{"bones": [hair]}]}}})
+    };
+    let mats: Vec<Value> = (0..s.materials)
+        .map(|i| json!({"name": format!("Mat {i} (Instance)"), "alphaMode": if i == 0 { "OPAQUE" } else { "MASK" }, "doubleSided": i > 0,
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "baseColorFactor": [1.0, 1.0 - i as f64 * 0.03, 1.0, 1.0]}}))
+        .collect();
+    let doc = json!({"asset": {"version": "2.0"}, "nodes": nodes, "meshes": [{"primitives": prims}],
+        "skins": [{"joints": (0..names.len()).collect::<Vec<_>>(), "inverseBindMatrices": ab}],
+        "materials": mats, "textures": [{"source": 0}], "images": [{"bufferView": img_view, "mimeType": "image/png"}],
+        "bufferViews": views, "accessors": accs, "buffers": [{"byteLength": bin.len()}], "extensions": ext});
+    let mut js = serde_json::to_vec(&doc).unwrap();
+    while js.len() % 4 != 0 {
+        js.push(b' ');
+    }
+    let mut out = b"glTF".to_vec();
+    out.extend([2u32, (28 + js.len() + bin.len()) as u32, js.len() as u32, 0x4E4F534A].iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(js);
+    out.extend([bin.len() as u32, 0x004E4942].iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(bin);
+    out
+}
+
+fn bone<'a>(m: &'a Model, n: &str) -> &'a vroid2tower::rig::Bone {
+    m.bones.iter().find(|b| b.name == n).unwrap_or_else(|| panic!("no bone {n}"))
+}
+
+/// Everything Tower's documentation asks for.
+fn check(m: &Model) {
+    assert!(m.mesh.pos.len() <= 30_000, "{} vertices", m.mesh.pos.len());
+    assert!(m.materials.len() <= 10);
+    assert_eq!(m.bones.iter().filter(|b| b.parent.is_none()).count(), 1);
+    assert_eq!(m.bones[0].name, "root");
+    for b in m.bones.iter().filter(|b| !b.name.starts_with("spring_")) {
+        let t = BONES.iter().find(|t| t.0 == b.name).expect("official bone name");
+        assert_eq!(b.parent.map_or("", |p| m.bones[p].name.as_str()), t.1, "parent of {}", b.name);
+        assert!((b.rot.y_axis - DVec3::from(t.3[1])).length() < 1e-6, "{} was rotated", b.name);
+    }
+    for w in &m.mesh.weights {
+        assert!((w.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-6);
+        assert!(w.len() <= 8);
+    }
+    assert!(m.mesh.pos.iter().map(|p| p.z).fold(f64::MAX, f64::min).abs() < 0.02, "stands on the floor");
+    assert!(m.length_error < 1e-6, "proportions changed by {}", m.length_error);
+    for t in &m.materials {
+        assert!(t.diffuse.width().is_power_of_two() && t.diffuse.width() == t.diffuse.height());
+        assert!(t.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+    let left = bone(m, "hand_l").pos;
+    assert!(left.x > 0.0, "left is +X");
+    assert!(bone(m, "ball_l").pos.y < bone(m, "foot_l").pos.y, "faces -Y");
+}
+
+#[test]
+fn both_vrm_versions_give_the_same_model() {
+    let a = convert(&avatar(&Spec::default()), &Options::default()).unwrap();
+    let b = convert(&avatar(&Spec { v1: false, ..Default::default() }), &Options::default()).unwrap();
+    check(&a);
+    check(&b);
+    assert_eq!((a.vrm_version, b.vrm_version), ("1.0", "0.x"));
+    assert_eq!(a.bones.len(), b.bones.len());
+    for (x, y) in a.bones.iter().zip(&b.bones) {
+        assert_eq!(x.name, y.name);
+        assert!(x.pos.distance(y.pos) < 1e-3, "{}: {} vs {}", x.name, x.pos, y.pos);
+    }
+    assert_eq!(a.license_notes.len(), 1, "modification=prohibited is reported");
+}
+
+#[test]
+fn a_pose_is_straightened_without_stretching() {
+    let m = convert(&avatar(&Spec { arm_droop: 40.0, ..Default::default() }), &Options::default()).unwrap();
+    check(&m);
+    let (u, h) = (bone(&m, "upperarm_l").pos, bone(&m, "hand_l").pos);
+    assert!((u.z - h.z).abs() < 0.5, "arm is level: {u} {h}");
+    assert!((bone(&m, "lowerarm_l").pos.distance(u) - 23.0).abs() < 1e-3);
+}
+
+#[test]
+fn too_many_vertices_are_simplified_close_to_the_budget() {
+    let o = Options { max_verts: 20_000, ..Default::default() };
+    let m = convert(&avatar(&Spec { grid: 230, ..Default::default() }), &o).unwrap();
+    check(&m);
+    assert!(m.simplified);
+    assert!((14_000..=20_000).contains(&m.mesh.pos.len()), "{} vertices", m.mesh.pos.len());
+}
+
+#[test]
+fn too_many_materials_are_atlased() {
+    let m = convert(&avatar(&Spec { materials: 25, grid: 30, ..Default::default() }), &Options::default()).unwrap();
+    check(&m);
+    assert_eq!(m.materials.len(), 10);
+    let atlas = m.materials.iter().position(|t| t.name.starts_with("Atlas")).unwrap();
+    for (uv, mat) in m.mesh.uv.iter().zip(&m.mesh.mat) {
+        assert!(*mat != atlas || uv.iter().all(|c| (0.0..=1.0).contains(c)));
+    }
+}
+
+#[test]
+fn transparent_triangles_are_dropped() {
+    let m = convert(&avatar(&Spec { grid: 40, ..Default::default() }), &Options { backfaces: false, ..Default::default() }).unwrap();
+    // Everything right of x=40/64 of the sheet is invisible.
+    let kept = m.mesh.tris.len() as f64 / m.source_tris as f64;
+    assert!((0.6..0.8).contains(&kept), "{kept}");
+}
+
+#[test]
+fn springs_fold_into_the_head_or_stay_when_asked() {
+    let file = avatar(&Spec::default());
+    let head_weight = |m: &Model| {
+        let h = m.bones.iter().position(|b| b.name == "head").unwrap();
+        m.mesh.weights.iter().flatten().filter(|w| w.0 == h).count()
+    };
+    let a = convert(&file, &Options::default()).unwrap();
+    let b = convert(&file, &Options { keep_springs: true, ..Default::default() }).unwrap();
+    check(&b);
+    assert_eq!((a.springs_kept, b.springs_kept), (0, 1));
+    assert!(head_weight(&a) > head_weight(&b));
+    assert_eq!(b.bones.last().unwrap().parent.map(|p| b.bones[p].name.as_str()), Some("head"));
+}
+
+#[test]
+fn missing_optional_bones_are_filled_in() {
+    let m = convert(&avatar(&Spec { chest: false, ..Default::default() }), &Options::default()).unwrap();
+    check(&m);
+    let z = |n: &str| bone(&m, n).pos.z;
+    assert!(z("pelvis") < z("spine_01") && z("spine_01") < z("spine_02") && z("spine_02") < z("spine_03") && z("spine_03") < z("neck_01"));
+}
+
+#[test]
+fn twist_bones_share_the_forearm() {
+    let m = convert(&avatar(&Spec::default()), &Options { forearm_twist: true, ..Default::default() }).unwrap();
+    check(&m);
+    let i = |n: &str| m.bones.iter().position(|b| b.name == n).unwrap();
+    let used = |n: &str| m.mesh.weights.iter().flatten().any(|w| w.0 == i(n));
+    assert!(used("lowerarm_twist_01_l") && !used("lowerarm_l"));
+}
+
+#[test]
+fn export_writes_consistent_files() {
+    let m = convert(&avatar(&Spec::default()), &Options::default()).unwrap();
+    let dir = std::env::temp_dir().join(format!("v2t-test-{}", std::process::id()));
+    let p = dae::export(&m, &dir, "My: avatar/..").unwrap();
+    assert_eq!(p.file_name().unwrap(), "My__avatar.dae");
+    let text = std::fs::read_to_string(&p).unwrap();
+    for t in &m.materials {
+        assert!(p.with_file_name(format!("{}_Diffuse.png", t.name)).exists());
+        assert!(text.contains(&format!("<init_from>{}_Diffuse.png</init_from>", t.name)));
+    }
+    assert!(!text.contains("NaN") && !text.contains("inf "));
+    std::fs::remove_dir_all(dir).unwrap();
+    for (pose, _) in POSES {
+        assert!(m.posed(pose, 0.3).0.iter().all(|p| p.is_finite()));
+    }
+}
+
+#[test]
+fn broken_files_give_errors_not_crashes() {
+    let good = avatar(&Spec::default());
+    let o = Options::default();
+    assert!(convert(b"", &o).is_err());
+    assert!(convert(b"PK\x03\x04 definitely not a vrm file", &o).is_err());
+    for cut in [15, 40, good.len() / 3, good.len() - 50] {
+        assert!(convert(&good[..cut], &o).is_err(), "cut at {cut}");
+    }
+    // Corrupt bytes may or may not be noticed, but must never panic.
+    for i in 0..60 {
+        let mut f = good.clone();
+        let at = 20 + (i * 7919) % (f.len() - 20);
+        f[at] ^= 0x5A;
+        let _ = convert(&f, &o);
+    }
+}

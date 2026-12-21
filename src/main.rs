@@ -1,0 +1,397 @@
+#![windows_subsystem = "windows"]
+//! Desktop app: drop a .vrm, check the preview, export.
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use vroid2tower::convert::{self, Model, Options, POSES, Pose, TOWER_MAX_MATERIALS, TOWER_MAX_VERTS};
+use vroid2tower::{dae, render, vrm};
+
+const WARN: Color32 = Color32::from_rgb(235, 180, 80);
+const BAD: Color32 = Color32::from_rgb(240, 110, 100);
+const GOOD: Color32 = Color32::from_rgb(120, 205, 130);
+
+struct Ready {
+    model: Model,
+    textures: Vec<image::RgbaImage>,
+    cutoff: Vec<f32>,
+    tri_mat: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Shot {
+    pose: Pose,
+    time: f64,
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+    size: [usize; 2],
+    model: u64,
+}
+
+enum Msg {
+    Loaded(PathBuf, Result<Arc<vrm::Vrm>, String>),
+    Converted(u64, Result<Arc<Ready>, String>),
+    Frame(Shot, image::RgbaImage),
+    Exported(Result<PathBuf, String>),
+}
+
+struct App {
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+    vrm: Option<Arc<vrm::Vrm>>,
+    ready: Option<Arc<Ready>>,
+    name: String,
+    options: Options,
+    converted_with: Options,
+    /// Bumped for every conversion so late results of old ones are ignored.
+    job: u64,
+    busy: Option<&'static str>,
+    error: Option<String>,
+    exported: Option<PathBuf>,
+    last_dir: Option<PathBuf>,
+    shot: Shot,
+    playing: bool,
+    drawn: Option<Shot>,
+    drawing: bool,
+    picture: Option<egui::TextureHandle>,
+}
+
+/// Runs work off the UI thread; a crash becomes an error message instead of a dead window.
+fn background<T>(f: impl FnOnce() -> anyhow::Result<T>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r.map_err(|e| format!("{e:#}")),
+        Err(_) => Err("Something in this file tripped up the converter. Try re-exporting it from VRoid Studio.".into()),
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx.all_styles_mut(|s| {
+            s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        });
+        let (tx, rx) = channel();
+        let mut app = App {
+            tx,
+            rx,
+            ctx: cc.egui_ctx.clone(),
+            vrm: None,
+            ready: None,
+            name: String::new(),
+            options: Options::default(),
+            converted_with: Options::default(),
+            job: 0,
+            busy: None,
+            error: None,
+            exported: None,
+            last_dir: None,
+            shot: Shot { pose: Pose::Relaxed, time: 0.2, yaw: 0.35, pitch: 0.05, zoom: 1.0, size: [10, 10], model: 0 },
+            playing: false,
+            drawn: None,
+            drawing: false,
+            picture: None,
+        };
+        // Dropping a file on the .exe icon passes it as an argument.
+        if let Some(p) = std::env::args_os().nth(1) {
+            app.load(p.into());
+        }
+        app
+    }
+
+    fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+    }
+
+    fn load(&mut self, path: PathBuf) {
+        self.busy = Some("Reading avatar...");
+        self.error = None;
+        self.exported = None;
+        self.last_dir = path.parent().map(Into::into);
+        self.spawn(move || {
+            let r = background(|| Ok(Arc::new(vrm::load(&std::fs::read(&path)?)?)));
+            Msg::Loaded(path, r)
+        });
+    }
+
+    fn convert(&mut self) {
+        let Some(v) = self.vrm.clone() else { return };
+        self.job += 1;
+        self.busy = Some("Converting...");
+        self.error = None;
+        self.exported = None;
+        self.converted_with = self.options.clone();
+        let (job, opt) = (self.job, self.options.clone());
+        self.spawn(move || {
+            Msg::Converted(
+                job,
+                background(|| {
+                    let model = convert::build(&v, &opt)?;
+                    Ok(Arc::new(Ready {
+                        textures: model.materials.iter().map(|m| m.diffuse.clone()).collect(),
+                        cutoff: model.materials.iter().map(|m| m.cutoff).collect(),
+                        tri_mat: model.mesh.tri_mat(),
+                        model,
+                    }))
+                }),
+            )
+        });
+    }
+
+    fn receive(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Loaded(path, Ok(v)) => {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    self.name = dae::safe_name(if v.title.is_empty() || !v.title.is_ascii() { &stem } else { &v.title });
+                    self.vrm = Some(v);
+                    self.convert();
+                }
+                Msg::Converted(job, r) if job == self.job => {
+                    self.busy = None;
+                    match r {
+                        Ok(r) => {
+                            self.ready = Some(r);
+                            self.shot.model = job;
+                        }
+                        Err(e) => {
+                            self.ready = None;
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                Msg::Converted(..) => {}
+                Msg::Loaded(_, Err(e)) => {
+                    self.busy = None;
+                    self.error = Some(e);
+                }
+                Msg::Frame(shot, img) => {
+                    self.drawing = false;
+                    self.drawn = Some(shot);
+                    let size = [img.width() as usize, img.height() as usize];
+                    let img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    self.picture = Some(self.ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
+                }
+                Msg::Exported(r) => {
+                    self.busy = None;
+                    match r {
+                        Ok(p) => self.exported = Some(p),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_preview(&mut self) {
+        let Some(r) = self.ready.clone() else { return };
+        if self.drawing || self.drawn == Some(self.shot) {
+            return;
+        }
+        self.drawing = true;
+        let s = self.shot;
+        self.spawn(move || {
+            let (pos, nrm) = r.model.posed(s.pose, s.time);
+            let scene = render::Scene {
+                pos: &pos,
+                uv: &r.model.mesh.uv,
+                tris: &r.model.mesh.tris,
+                mat: &r.tri_mat,
+                textures: &r.textures,
+                cutoff: &r.cutoff,
+            };
+            Msg::Frame(s, render::shade(&scene, &nrm, s.yaw, s.pitch, s.zoom, s.size[0], s.size[1]))
+        });
+    }
+
+    fn browse(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("VRM avatar", &["vrm"]);
+        if let Some(p) = &self.last_dir {
+            d = d.set_directory(p);
+        }
+        if let Some(p) = d.pick_file() {
+            self.load(p);
+        }
+    }
+
+    fn export(&mut self) {
+        let Some(r) = self.ready.clone() else { return };
+        let mut d = rfd::FileDialog::new().set_title("Choose where to put the exported folder");
+        if let Some(p) = &self.last_dir {
+            d = d.set_directory(p);
+        }
+        if let Some(dir) = d.pick_folder() {
+            self.busy = Some("Writing files...");
+            self.exported = None;
+            self.error = None;
+            let name = self.name.clone();
+            self.spawn(move || Msg::Exported(background(|| dae::export(&r.model, &dir, &name))));
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.heading("VRoid to Tower Unite");
+        ui.add_space(4.0);
+        let idle = self.busy.is_none();
+        if ui.add_enabled(idle, egui::Button::new("Open avatar (.vrm)...").min_size(egui::vec2(ui.available_width(), 32.0))).clicked() {
+            self.browse();
+        }
+        if let Some(r) = self.ready.clone() {
+            let m = &r.model;
+            ui.separator();
+            let by = if m.author.is_empty() { String::new() } else { format!(" by {}", m.author) };
+            ui.label(format!("{}{by} (VRM {})", if m.title.is_empty() { "Untitled avatar" } else { &m.title }, m.vrm_version));
+            egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
+                let mut row = |k: &str, v: String| {
+                    ui.label(RichText::new(k).weak());
+                    ui.label(v);
+                    ui.end_row();
+                };
+                row("Vertices", format!("{} of {TOWER_MAX_VERTS}{}", m.mesh.pos.len(), if m.simplified { format!(" (was {})", m.source_verts) } else { String::new() }));
+                row("Materials", format!("{} of {TOWER_MAX_MATERIALS}", m.materials.len()));
+                row("Height", format!("{:.0} cm", m.height_cm));
+                row("Proportions", if m.length_error < 1e-4 { "unchanged".into() } else { format!("{:.2}% off", m.length_error * 100.0) });
+            });
+            if m.simplified {
+                ui.colored_label(WARN, "The avatar was over Tower's vertex limit, so its mesh was simplified. The face is kept intact where possible.");
+            }
+            for n in &m.license_notes {
+                ui.colored_label(WARN, n);
+            }
+            for n in &m.notes {
+                ui.label(RichText::new(n).weak());
+            }
+            if m.spring_bones > 0 && m.springs_kept == 0 {
+                ui.label(RichText::new("Hair and skirts follow the body but don't swing: Tower doesn't accept extra bones.").weak());
+            }
+        }
+        ui.separator();
+        ui.collapsing("Options", |ui| {
+            let o = &mut self.options;
+            ui.add(egui::Slider::new(&mut o.max_verts, 5000..=TOWER_MAX_VERTS).step_by(500.0).text("vertices"))
+                .on_hover_text("The avatar is only simplified if it has more than this. Tower's importer can split a few extra vertices, so leave some room below 30000.");
+            egui::ComboBox::from_id_salt("tex").selected_text(format!("{} px", o.max_texture)).show_ui(ui, |ui| {
+                for s in [512, 1024, 2048] {
+                    ui.selectable_value(&mut o.max_texture, s, format!("{s} px{}", if s == 1024 { " (recommended)" } else { "" }));
+                }
+            }).response.on_hover_text("Largest texture. Tower's limit is 40 MB for the whole model.");
+            ui.checkbox(&mut o.backfaces, "Add inner sides to cloth and hair").on_hover_text("Tower draws surfaces from one side only. Without this you can see through skirts and hair from behind.");
+            ui.checkbox(&mut o.normal_maps, "Export normal maps");
+            ui.add_enabled(o.normal_maps, egui::Checkbox::new(&mut o.flip_green, "Unreal-style normal maps")).on_hover_text("Turn off if bumps look inverted in Tower.");
+            ui.checkbox(&mut o.forearm_twist, "Use forearm twist bones").on_hover_text("Reduces pinching at the wrist, but changes the original forearm weights.");
+            ui.checkbox(&mut o.keep_springs, "Keep spring bones (experimental)").on_hover_text("Exports hair and skirt bones as extra bones. Tower's guide says extra bones aren't supported, so the import will probably fail. Only useful if a game update adds support.");
+        });
+        if self.ready.is_some() || self.vrm.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
+            });
+            let b = egui::Button::new(RichText::new("Export for Tower Unite...").strong().color(Color32::WHITE)).fill(Color32::from_rgb(92, 72, 190)).min_size(egui::vec2(ui.available_width(), 36.0));
+            if ui.add_enabled(idle && self.ready.is_some() && !self.name.trim().is_empty(), b).clicked() {
+                self.export();
+            }
+        }
+        if let Some(b) = self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(b);
+            });
+        }
+        if let Some(e) = &self.error {
+            ui.colored_label(BAD, e);
+        }
+        if let Some(p) = self.exported.clone() {
+            ui.colored_label(GOOD, format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()));
+            if ui.button("Open folder").clicked() {
+                let dir = p.parent().unwrap_or(&p);
+                let cmd = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                let _ = std::process::Command::new(cmd).arg(dir).spawn();
+            }
+            ui.label("Next, in Tower Unite: Workshop Editor > Player Model/Item Creation > My Imports > Player Model > Import, then pick that .dae file.");
+            if let Some(r) = &self.ready {
+                ui.label("Then set each material's Transparency:");
+                egui::Grid::new("mats").num_columns(2).striped(true).show(ui, |ui| {
+                    for m in &r.model.materials {
+                        ui.label(m.mode);
+                        ui.add(egui::Label::new(RichText::new(&m.name).small()).extend());
+                        ui.end_row();
+                    }
+                });
+                ui.label(RichText::new("This list is also in HOW TO IMPORT.txt.").weak());
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        if self.ready.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(if self.busy.is_some() { "" } else { "Drop a .vrm file here" }).size(22.0).weak());
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (p, n) in POSES {
+                ui.selectable_value(&mut self.shot.pose, p, n);
+            }
+            if matches!(self.shot.pose, Pose::Walk | Pose::Wave) {
+                ui.checkbox(&mut self.playing, "Play");
+            }
+            ui.label(RichText::new("Drag to turn, scroll to zoom").weak());
+        });
+        let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+        let px = ui.ctx().pixels_per_point();
+        self.shot.size = [rect.width(), rect.height()].map(|v| ((v * px) as usize).clamp(16, 1600));
+        let d = r.drag_delta();
+        self.shot.yaw -= d.x as f64 * 0.01;
+        self.shot.pitch = (self.shot.pitch + d.y as f64 * 0.01).clamp(-1.4, 1.4);
+        if r.hovered() {
+            let s = ui.input(|i| i.smooth_scroll_delta.y) as f64;
+            self.shot.zoom = (self.shot.zoom * (s * 0.004).exp()).clamp(0.6, 8.0);
+        }
+        if self.playing && matches!(self.shot.pose, Pose::Walk | Pose::Wave) {
+            self.shot.time = ui.input(|i| i.time) % 1.0;
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        if let Some(t) = &self.picture {
+            ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        self.draw_preview();
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.receive();
+        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(p) = dropped
+            && self.busy.is_none()
+        {
+            self.load(p);
+        }
+        egui::Panel::left("side").exact_size(350.0).resizable(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.sidebar(ui));
+        });
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+        // Reconvert once a slider is let go.
+        if self.busy.is_none() && self.vrm.is_some() && self.options != self.converted_with && !ui.input(|i| i.pointer.any_down()) {
+            self.convert();
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1040.0, 760.0]).with_min_inner_size([760.0, 520.0]).with_icon(icon).with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("VRoid to Tower Unite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

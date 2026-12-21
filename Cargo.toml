@@ -1,0 +1,39 @@
+[package]
+name = "vroid2tower"
+version = "1.0.0"
+edition = "2024"
+description = "Converts VRoid / VRM avatars into Tower Unite player models"
+default-run = "vroid2tower"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "vroid2tower"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "vroid2tower-cli"
+path = "src/bin/vroid2tower-cli.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11"], optional = true }
+glam = "0.34.4"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+meshopt = "0.7.0"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"], optional = true }
+serde_json = "1.0.157"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# Keep image decoding and rasterising usable in `cargo test`.
+[profile.dev]
+opt-level = 2

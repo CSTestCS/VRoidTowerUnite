@@ -1,0 +1,51 @@
+# VRoid to Tower Unite
+
+A Windows app that turns a VRoid Studio avatar (`.vrm`) into a Tower Unite player model.
+
+**Download:** [`dist/VRoidToTowerUnite.exe`](dist/VRoidToTowerUnite.exe). It is one file with nothing to install.
+Windows may show a SmartScreen warning because the file isn't code-signed.
+
+## Use
+
+1. Open the app and drop your `.vrm` on it (VRM 0.x and 1.0 both work).
+2. Check the preview. The pose buttons move the exported skeleton, so what bends there is what bends in game.
+3. Click **Export for Tower Unite** and pick a folder.
+4. In Tower Unite: **Workshop Editor > Player Model/Item Creation > My Imports > Player Model > Import**, and pick the exported `.dae`.
+5. Set each material's Transparency as listed in the app and in `HOW TO IMPORT.txt`.
+
+Step 4 can't be automated: the importer that makes Tower's own `.model` files only exists inside the game.
+
+## What it does
+
+| Tower Unite needs | What the app does |
+| --- | --- |
+| The official v3 skeleton, with its bone names and angles | Fits that skeleton to your avatar. Every bone length comes from the avatar, so proportions don't change. Arms, legs and fingers are rotated slightly into Tower's T-pose. |
+| Weights on those bones only | Humanoid weights are carried over as they are. Hair, skirt and accessory weights go to the body bone they hang from. |
+| At most 30,000 vertices | Removes fully transparent triangles, then simplifies only if still needed. The face is protected, and remaining vertices keep their exact weights. |
+| At most 10 materials | Merges the smallest ones into a texture atlas. |
+| One-sided surfaces | Adds inner faces to cloth and hair where they can be seen. |
+| `<Material>_Diffuse.png` / `_Normal.png`, square, power of two | Bakes colour tints and writes the files next to the `.dae`. |
+
+## Spring bones
+
+Hair and skirts **do not swing** in Tower Unite. The [official guide](https://www.towerunite.com/guides/wk_creatingcharacters_v3.html)
+says "At the moment you cannot add extra bones", and spring bones are extra bones. They follow the head, chest or legs instead.
+"Keep spring bones (experimental)" exports them anyway, in case an update adds support. Expect the import to fail until then.
+
+Facial expressions, MToon shading and outlines are not carried over either.
+
+## Command line
+
+`vroid2tower-cli.exe avatar.vrm [output folder]` does the same thing. Run it with `--help` for options, including `--preview sheet.png`.
+
+## Build
+
+Needs Rust. On Linux, also `g++-mingw-w64-x86-64`:
+
+```
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+cargo test --no-default-features
+```
+
+`src/rig_data.rs` holds the official skeleton's rest pose. If Pixeltail updates the rig, regenerate it with `tools/dump_rig.py`.

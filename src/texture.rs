@@ -1,0 +1,344 @@
+//! Turns VRM materials into at most N Tower materials, each with one square,
+//! power-of-two diffuse map (and optional normal map).
+use crate::vrm::{Alpha, Material, Vrm};
+use anyhow::{Result, bail};
+use image::{Rgba, RgbaImage, imageops};
+use std::collections::HashMap;
+
+pub struct OutMaterial {
+    pub name: String,
+    /// The Transparency mode to pick in Tower's metadata editor.
+    pub mode: &'static str,
+    pub cutoff: f32,
+    pub diffuse: RgbaImage,
+    pub normal: Option<RgbaImage>,
+    pub sources: Vec<String>,
+}
+
+/// One distinct look; several VRM materials can share it.
+struct Unit {
+    mat: usize,
+    names: Vec<String>,
+    class: Alpha,
+    normal: Option<usize>,
+    lo: [f32; 2],
+    hi: [f32; 2],
+}
+
+/// The part of the geometry the material step needs; UVs are rewritten in place.
+pub struct UvMesh<'a> {
+    pub uv: &'a mut [[f32; 2]],
+    pub vert_mat: &'a [usize],
+    pub tris: &'a [[u32; 3]],
+}
+
+/// Visits the alpha of every texel a triangle touches; stops when `f` returns true.
+fn any_texel(img: &RgbaImage, uv: [[f32; 2]; 3], mut f: impl FnMut(u8) -> bool) -> bool {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let p = uv.map(|u| [u[0] * w, u[1] * h]);
+    let lo = [0, 1].map(|k| p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor() as i64);
+    let hi = [0, 1].map(|k| p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil() as i64);
+    if (hi[0].saturating_sub(lo[0])).max(1).saturating_mul(hi[1].saturating_sub(lo[1]).max(1)) > 40_000_000 {
+        return true; // absurdly tiled: assume visible
+    }
+    let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+    let sign = edge(p[0], p[1], p[2][0], p[2][1]).signum();
+    // One texel of slack so thin triangles and bilinear filtering are covered.
+    let slack = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).abs() + (b[1] - a[1]).abs();
+    let s = [slack(p[0], p[1]), slack(p[1], p[2]), slack(p[2], p[0])];
+    for y in lo[1]..=hi[1] {
+        for x in lo[0]..=hi[0] {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let e = [edge(p[0], p[1], fx, fy), edge(p[1], p[2], fx, fy), edge(p[2], p[0], fx, fy)];
+            if (0..3).all(|k| e[k] * sign >= -s[k]) {
+                let px = img.get_pixel(x.rem_euclid(w as i64) as u32, y.rem_euclid(h as i64) as u32);
+                if f(px[3]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Drops triangles whose texture is fully transparent (VRoid hides covered skin this way).
+pub fn cull_transparent(vrm: &Vrm, m: &UvMesh) -> Vec<[u32; 3]> {
+    m.tris
+        .iter()
+        .filter(|t| {
+            let Some(mat) = vrm.materials.get(m.vert_mat[t[0] as usize]) else { return true };
+            let Some(img) = mat.base_image.and_then(|i| vrm.images[i].as_ref()) else { return true };
+            let limit = match mat.alpha {
+                Alpha::Opaque => return true,
+                Alpha::Mask => mat.cutoff.min(0.5),
+                Alpha::Blend => 0.08,
+            } / mat.color[3].max(0.01);
+            any_texel(img, t.map(|i| m.uv[i as usize]), |a| a as f32 >= limit * 255.0)
+        })
+        .copied()
+        .collect()
+}
+
+fn to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+fn to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// The material's texture with its colour tint baked in.
+fn baked(vrm: &Vrm, m: Option<&Material>, solid: bool) -> RgbaImage {
+    let color = m.map_or([1.0; 4], |m| m.color);
+    let src = m.and_then(|m| m.base_image).and_then(|i| vrm.images[i].as_ref());
+    let mut img = src.cloned().unwrap_or_else(|| RgbaImage::from_pixel(16, 16, Rgba([255; 4])));
+    let lut: Vec<[u8; 256]> = (0..3)
+        .map(|k| {
+            std::array::from_fn(|v| {
+                if color[k] >= 0.999 { v as u8 } else { (to_srgb(to_linear(v as f32 / 255.0) * color[k].max(0.0)) * 255.0).round() as u8 }
+            })
+        })
+        .collect();
+    for p in img.pixels_mut() {
+        (0..3).for_each(|k| p[k] = lut[k][p[k] as usize]);
+        p[3] = if solid { 255 } else { (p[3] as f32 * color[3].clamp(0.0, 1.0)) as u8 };
+    }
+    img
+}
+
+fn is_flat(img: &RgbaImage) -> bool {
+    img.pixels().all(|p| p[0].abs_diff(128) < 4 && p[1].abs_diff(128) < 4 && p[2] > 250)
+}
+
+fn square(img: RgbaImage, max: u32) -> RgbaImage {
+    let s = img.width().max(img.height()).next_power_of_two();
+    // Rounding 1100 up to 2048 only wastes memory.
+    let s = if s as f32 > img.width().max(img.height()) as f32 * 1.5 { s / 2 } else { s }.clamp(4, max);
+    if img.dimensions() == (s, s) { img } else { imageops::resize(&img, s, s, imageops::FilterType::CatmullRom) }
+}
+
+fn clean(name: &str) -> String {
+    // "F00_000_Hair_00_HAIR_01 (Instance)" -> "F00_000_Hair_00_HAIR_01"
+    let n: String = name
+        .trim_end_matches("(Instance)")
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let n = n.trim_matches('_').to_string();
+    if n.is_empty() { "Material".into() } else { n.chars().take(48).collect() }
+}
+
+/// Returns the new materials and, per vertex, the index of its new material.
+pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, normals: bool, flip_green: bool) -> Result<(Vec<OutMaterial>, Vec<usize>)> {
+    // 1. Collapse materials that look identical once shaders are out of the picture.
+    let mut units: Vec<Unit> = Vec::new();
+    let mut unit_of: HashMap<usize, usize> = HashMap::new();
+    let mut by_key: HashMap<(Option<usize>, Option<usize>, [u32; 4], Alpha), usize> = HashMap::new();
+    let mut flat: HashMap<usize, bool> = HashMap::new();
+    let mut hist: HashMap<usize, [u64; 3]> = HashMap::new();
+    for t in mesh.tris {
+        let m = mesh.vert_mat[t[0] as usize];
+        if let Some(mat) = vrm.materials.get(m)
+            && mat.alpha == Alpha::Blend
+        {
+            // Is this really see-through, or just an anti-aliased cutout?
+            let h = hist.entry(m).or_default();
+            if let Some(img) = mat.base_image.and_then(|i| vrm.images[i].as_ref()) {
+                any_texel(img, t.map(|i| mesh.uv[i as usize]), |a| {
+                    let a = a as f32 / 255.0 * mat.color[3];
+                    h[if a < 0.08 { 0 } else if a < 0.6 { 1 } else { 2 }] += 1;
+                    false
+                });
+            } else {
+                h[if mat.color[3] < 0.6 { 1 } else { 2 }] += 1;
+            }
+        }
+        if unit_of.contains_key(&m) {
+            continue;
+        }
+        let mat = vrm.materials.get(m);
+        if let Some(i) = mat.and_then(|m| m.base_image)
+            && vrm.images[i].is_none()
+        {
+            bail!("texture for material '{}' could not be decoded", mat.unwrap().name);
+        }
+        let normal = mat.and_then(|m| m.normal_image).filter(|_| normals).filter(|i| {
+            !*flat.entry(*i).or_insert_with(|| vrm.images[*i].as_ref().is_none_or(is_flat))
+        });
+        let class = mat.map_or(Alpha::Opaque, |m| m.alpha);
+        let key = (mat.and_then(|m| m.base_image), normal, mat.map_or([0; 4], |m| m.color.map(f32::to_bits)), class);
+        let name = mat.map_or("Material".to_string(), |m| m.name.clone());
+        let u = *by_key.entry(key).or_insert_with(|| {
+            units.push(Unit { mat: m, names: vec![], class, normal, lo: [f32::MAX; 2], hi: [f32::MIN; 2] });
+            units.len() - 1
+        });
+        units[u].names.push(name);
+        unit_of.insert(m, u);
+    }
+    // Translucent disables shading and sorts badly in Tower, so only truly see-through
+    // materials keep it; eyebrows, lashes and so on become Masked.
+    for u in &mut units {
+        if u.class == Alpha::Blend {
+            let h = hist.get(&u.mat).copied().unwrap_or_default();
+            if h[1] <= h[2] * 2 {
+                u.class = Alpha::Mask;
+            }
+        }
+    }
+    for t in mesh.tris {
+        let u = &mut units[unit_of[&mesh.vert_mat[t[0] as usize]]];
+        for i in t {
+            for k in 0..2 {
+                u.lo[k] = u.lo[k].min(mesh.uv[*i as usize][k]);
+                u.hi[k] = u.hi[k].max(mesh.uv[*i as usize][k]);
+            }
+        }
+    }
+
+    // 2. Group units into atlases until the count fits. Cheapest (fewest texels) first.
+    let texels = |u: &Unit| -> f32 {
+        let (w, h) = vrm.materials.get(u.mat).and_then(|m| m.base_image).and_then(|i| vrm.images[i].as_ref()).map_or((16, 16), |i| i.dimensions());
+        ((u.hi[0] - u.lo[0]) * w as f32).max(1.0) * ((u.hi[1] - u.lo[1]) * h as f32).max(1.0)
+    };
+    // Solid parts can share a Masked atlas (their alpha is just 1); see-through ones can't.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut excess = units.len().saturating_sub(max_materials.max(2));
+    for blend in [false, true] {
+        let mut c: Vec<usize> = (0..units.len()).filter(|&i| (units[i].class == Alpha::Blend) == blend).collect();
+        c.sort_by(|a, b| texels(&units[*a]).total_cmp(&texels(&units[*b])));
+        let k = if excess > 0 { (excess + 1).min(c.len()) } else { 0 };
+        if k > 1 {
+            excess -= k - 1;
+            groups.push(c.drain(..k).collect());
+        }
+        groups.extend(c.into_iter().map(|u| vec![u]));
+    }
+
+    // 3. Bake.
+    let mut out: Vec<OutMaterial> = Vec::new();
+    let mut place: HashMap<usize, (usize, Option<[f32; 4]>)> = HashMap::new(); // unit -> (material, uv scale/offset)
+    for g in &groups {
+        let class = g.iter().map(|&u| units[u].class).max().unwrap();
+        let solid = |u: &Unit| u.class == Alpha::Opaque;
+        let mode = match class {
+            Alpha::Opaque => "None",
+            Alpha::Mask => "Masked",
+            Alpha::Blend => "Translucent",
+        };
+        let mut name = if g.len() == 1 { clean(&units[g[0]].names[0]) } else { format!("Atlas_{mode}") };
+        let base = name.clone();
+        let mut n = 2;
+        while out.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        let get_normal = |u: &Unit| u.normal.and_then(|i| vrm.images[i].clone());
+        let (diffuse, normal);
+        if g.len() == 1 {
+            let u = &units[g[0]];
+            diffuse = square(baked(vrm, vrm.materials.get(u.mat), solid(u)), max_size);
+            normal = get_normal(u).map(|n| square(n, max_size));
+            place.insert(g[0], (out.len(), None));
+        } else {
+            // Power-of-two cells, largest first, laid out along a Z-curve: packs without gaps.
+            let mut cells: Vec<(usize, u32)> = g
+                .iter()
+                .map(|&ui| {
+                    let u = &units[ui];
+                    let (w, h) = vrm.materials.get(u.mat).and_then(|m| m.base_image).and_then(|i| vrm.images[i].as_ref()).map_or((16, 16), |i| i.dimensions());
+                    let shrink = (max_size as f32 / w.max(h) as f32).min(1.0);
+                    let px = ((u.hi[0] - u.lo[0]) * w as f32).max((u.hi[1] - u.lo[1]) * h as f32) * shrink;
+                    (ui, ((px * 0.75).max(16.0) as u32).next_power_of_two().min(max_size))
+                })
+                .collect();
+            cells.sort_by_key(|c| std::cmp::Reverse(c.1));
+            let area = |c: &[(usize, u32)]| c.iter().map(|c| (c.1 as u64).pow(2)).sum::<u64>();
+            let limit = (max_size * 2).min(4096).max(max_size);
+            while area(&cells) > (limit as u64).pow(2) {
+                let big = cells[0].1;
+                cells.iter_mut().filter(|c| c.1 == big).for_each(|c| c.1 /= 2);
+            }
+            let size = ((area(&cells) as f64).sqrt().ceil() as u32).next_power_of_two();
+            let mut cursor = 0u64;
+            let mut d = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, if class == Alpha::Opaque { 255 } else { 0 }]));
+            let mut nm = g.iter().any(|&u| units[u].normal.is_some()).then(|| RgbaImage::from_pixel(size, size, Rgba([128, 128, 255, 255])));
+            for &(ui, cell) in &cells {
+                let u = &units[ui];
+                let bits = |mut v: u64| {
+                    let mut r = 0;
+                    let mut b = 0;
+                    while v > 0 {
+                        r |= ((v & 1) as u32) << b;
+                        v >>= 2;
+                        b += 1;
+                    }
+                    r
+                };
+                let (cx, cy) = (bits(cursor), bits(cursor >> 1));
+                cursor += (cell as u64).pow(2);
+                let pad = (cell / 32).max(1) as f32;
+                let inner = cell as f32 - 2.0 * pad;
+                let ext = [0, 1].map(|k| (u.hi[k] - u.lo[k]).max(1e-4));
+                // The padding samples beyond the used UV area, so filtering never bleeds.
+                let blit = |src: &RgbaImage, dst: &mut RgbaImage| {
+                    let step = [ext[0] / inner * src.width() as f32, ext[1] / inner * src.height() as f32];
+                    let taps = step.map(|s| (s.ceil() as i32).clamp(1, 8));
+                    for y in 0..cell {
+                        for x in 0..cell {
+                            let mut acc = [0f32; 4];
+                            for ty in 0..taps[1] {
+                                for tx in 0..taps[0] {
+                                    let fx = x as f32 + (tx as f32 + 0.5) / taps[0] as f32 - pad;
+                                    let fy = y as f32 + (ty as f32 + 0.5) / taps[1] as f32 - pad;
+                                    let p = crate::render::texel(src, [u.lo[0] + fx / inner * ext[0], u.lo[1] + fy / inner * ext[1]]);
+                                    (0..4).for_each(|k| acc[k] += p[k] as f32);
+                                }
+                            }
+                            let n = (taps[0] * taps[1]) as f32;
+                            dst.put_pixel(cx + x, cy + y, Rgba(acc.map(|v| (v / n).round() as u8)));
+                        }
+                    }
+                };
+                blit(&baked(vrm, vrm.materials.get(u.mat), solid(u)), &mut d);
+                if let (Some(nm), Some(src)) = (nm.as_mut(), get_normal(u)) {
+                    blit(&src, nm);
+                }
+                let s = [0, 1].map(|k| inner / size as f32 / ext[k]);
+                let o = [cx, cy].map(|c| (c as f32 + pad) / size as f32);
+                place.insert(ui, (out.len(), Some([s[0], s[1], o[0] - u.lo[0] * s[0], o[1] - u.lo[1] * s[1]])));
+            }
+            (diffuse, normal) = (d, nm);
+        }
+        let normal = normal.map(|mut n| {
+            for p in n.pixels_mut() {
+                p[3] = 255;
+                if flip_green {
+                    p[1] = 255 - p[1];
+                }
+            }
+            n
+        });
+        out.push(OutMaterial {
+            name,
+            mode,
+            cutoff: match class {
+                Alpha::Opaque => 0.0,
+                Alpha::Mask => 0.333, // Unreal's default clip value
+                Alpha::Blend => 0.08,
+            },
+            diffuse,
+            normal,
+            sources: g.iter().flat_map(|&u| units[u].names.clone()).collect(),
+        });
+    }
+    let mut vert_out = vec![0; mesh.uv.len()];
+    for (i, uv) in mesh.uv.iter_mut().enumerate() {
+        // Vertices only used by culled triangles have no unit; they are dropped later.
+        let Some((m, xf)) = unit_of.get(&mesh.vert_mat[i]).and_then(|u| place.get(u)) else { continue };
+        vert_out[i] = *m;
+        if let Some([sx, sy, ox, oy]) = xf {
+            *uv = [uv[0] * sx + ox, uv[1] * sy + oy];
+        }
+    }
+    Ok((out, vert_out))
+}
