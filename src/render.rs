@@ -95,7 +95,8 @@ pub fn bounds(pos: &[DVec3]) -> (DVec3, DVec3) {
 }
 
 /// Shaded picture on a transparent background, 2x supersampled.
-pub fn shade(s: &Scene, normals: &[DVec3], yaw: f64, pitch: f64, zoom: f64, w: usize, h: usize) -> RgbaImage {
+/// `mark` tints triangles, to point something out.
+pub fn shade(s: &Scene, normals: &[DVec3], mark: impl Fn(usize) -> bool, yaw: f64, pitch: f64, zoom: f64, w: usize, h: usize) -> RgbaImage {
     let (lo, hi) = bounds(s.pos);
     let size = hi - lo;
     let fit = (h as f64 / size.z.max(1.0)).min(w as f64 / size.x.max(size.y).max(1.0));
@@ -111,7 +112,11 @@ pub fn shade(s: &Scene, normals: &[DVec3], yaw: f64, pitch: f64, zoom: f64, w: u
         let c = texel(&s.textures[s.mat[t]], uv_at(s, tri, b));
         let n = normals[tri[0] as usize] * b.x + normals[tri[1] as usize] * b.y + normals[tri[2] as usize] * b.z;
         let l = (0.78 + 0.22 * n.normalize_or_zero().dot(light)) as f32;
-        big[i] = [c[0] as f32 * l, c[1] as f32 * l, c[2] as f32 * l, 255.0];
+        let mut c = [c[0] as f32 * l, c[1] as f32 * l, c[2] as f32 * l, 255.0];
+        if mark(t) {
+            c = [c[0] * 0.35 + 165.0 * l, c[1] * 0.35 + 60.0 * l, c[2] * 0.35 + 140.0 * l, 255.0];
+        }
+        big[i] = c;
     });
     RgbaImage::from_fn(w as u32, h as u32, |x, y| {
         let mut a = [0f32; 4];

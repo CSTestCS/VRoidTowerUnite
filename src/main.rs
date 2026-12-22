@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use vroid2tower::convert::{self, Model, Options, POSES, Pose, TOWER_MAX_MATERIALS, TOWER_MAX_VERTS};
+use vroid2tower::texture::{self, Arrangement, Part, Place};
 use vroid2tower::{dae, render, vrm};
 
 const WARN: Color32 = Color32::from_rgb(235, 180, 80);
@@ -27,6 +28,8 @@ struct Shot {
     zoom: f64,
     size: [usize; 2],
     model: u64,
+    /// Row of the material list to point out.
+    mark: Option<usize>,
 }
 
 enum Msg {
@@ -43,6 +46,9 @@ struct App {
     vrm: Option<Arc<vrm::Vrm>>,
     ready: Option<Arc<Ready>>,
     name: String,
+    parts: Arc<Vec<Part>>,
+    /// Small pictures of the avatar's textures, by material.
+    thumbs: Vec<Option<egui::TextureHandle>>,
     options: Options,
     converted_with: Options,
     /// Bumped for every conversion so late results of old ones are ignored.
@@ -81,6 +87,8 @@ impl App {
             vrm: None,
             ready: None,
             name: String::new(),
+            parts: Arc::default(),
+            thumbs: vec![],
             options: Options::default(),
             converted_with: Options::default(),
             job: 0,
@@ -88,7 +96,7 @@ impl App {
             error: None,
             exported: None,
             last_dir: None,
-            shot: Shot { pose: Pose::Relaxed, time: 0.2, yaw: 0.35, pitch: 0.05, zoom: 1.0, size: [10, 10], model: 0 },
+            shot: Shot { pose: Pose::Relaxed, time: 0.2, yaw: 0.35, pitch: 0.05, zoom: 1.0, size: [10, 10], model: 0, mark: None },
             playing: false,
             drawn: None,
             drawing: false,
@@ -127,6 +135,7 @@ impl App {
         self.error = None;
         self.exported = None;
         self.converted_with = self.options.clone();
+        self.parts = Arc::new(texture::parts(&v, &convert::used_materials(&v, &self.options)));
         let (job, opt) = (self.job, self.options.clone());
         self.spawn(move || {
             Msg::Converted(
@@ -150,6 +159,12 @@ impl App {
                 Msg::Loaded(path, Ok(v)) => {
                     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                     self.name = dae::safe_name(if v.title.is_empty() || !v.title.is_ascii() { &stem } else { &v.title });
+                    // Loading a new version of the same avatar keeps the material choices.
+                    let names = |v: &vrm::Vrm| v.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+                    if self.vrm.as_ref().is_none_or(|old| names(old) != names(&v)) {
+                        self.options.arrange = Arrangement::new();
+                    }
+                    self.thumbs = v.materials.iter().map(|m| self.thumb(&v, m)).collect();
                     self.vrm = Some(v);
                     self.convert();
                 }
@@ -196,6 +211,7 @@ impl App {
         }
         self.drawing = true;
         let s = self.shot;
+        let marked = s.mark.and_then(|i| self.parts.get(i)).map_or(vec![], |p| p.ids.clone());
         self.spawn(move || {
             let (pos, nrm) = r.model.posed(s.pose, s.time);
             let scene = render::Scene {
@@ -206,7 +222,7 @@ impl App {
                 textures: &r.textures,
                 cutoff: &r.cutoff,
             };
-            Msg::Frame(s, render::shade(&scene, &nrm, s.yaw, s.pitch, s.zoom, s.size[0], s.size[1]))
+            Msg::Frame(s, render::shade(&scene, &nrm, |t| marked.contains(&r.model.mesh.src[r.model.mesh.tris[t][0] as usize]), s.yaw, s.pitch, s.zoom, s.size[0], s.size[1]))
         });
     }
 
@@ -235,6 +251,72 @@ impl App {
         }
     }
 
+    fn thumb(&self, v: &vrm::Vrm, m: &vrm::Material) -> Option<egui::TextureHandle> {
+        let mut t = image::imageops::thumbnail(v.images[m.base_image?].as_ref()?, 56, 56);
+        for p in t.pixels_mut() {
+            (0..3).for_each(|k| p[k] = (p[k] as f32 * m.color[k].clamp(0.0, 1.0).powf(1.0 / 2.2)) as u8);
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([56, 56], t.as_raw());
+        Some(self.ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR))
+    }
+
+    /// Lets the user decide which parts share a Tower material.
+    fn arrange(&mut self, ui: &mut egui::Ui) {
+        let Some(v) = self.vrm.clone() else { return };
+        let parts = self.parts.clone();
+        let used = convert::used_materials(&v, &self.options);
+        ui.label(RichText::new(format!("Tower allows {TOWER_MAX_MATERIALS} materials, and effects like glow or shine apply to a whole one. Keep a part on its own, or group parts that should look alike. The rest is arranged automatically. Point at a row to see the part.")).weak());
+        if ui.add_enabled(!self.options.arrange.is_empty(), egui::Button::new("Reset to automatic")).clicked() {
+            self.options.arrange.clear();
+        }
+        let mut mark = None;
+        for (i, p) in parts.iter().enumerate() {
+            let now = self.options.arrange.get(&p.ids[0]).copied();
+            let shared = self.ready.as_ref().and_then(|r| r.model.materials.iter().find(|m| m.source_ids.contains(&p.ids[0]))).is_some_and(|m| parts.iter().filter(|q| m.source_ids.contains(&q.ids[0])).count() > 1);
+            let label = |c: Option<Place>| match c {
+                None if now.is_some() => "Auto".to_string(),
+                None => format!("Auto ({})", if shared { "shared" } else { "alone" }),
+                Some(Place::Own) => "On its own".into(),
+                Some(Place::Group(g)) => texture::group_name(g),
+            };
+            let taken: std::collections::BTreeSet<u8> = self.options.arrange.values().filter_map(|c| if let Place::Group(g) = c { Some(*g) } else { None }).collect();
+            let next = (0..TOWER_MAX_MATERIALS as u8).find(|g| !taken.contains(g));
+            let mut choices = vec![None, Some(Place::Own)];
+            choices.extend(taken.iter().copied().chain(next).map(|g| Some(Place::Group(g))));
+            let row = ui.horizontal(|ui| {
+                match self.thumbs.get(p.ids[0]).and_then(|t| t.as_ref()) {
+                    Some(t) => ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(28.0, 28.0))),
+                    None => ui.allocate_response(egui::vec2(28.0, 28.0), egui::Sense::hover()),
+                };
+                ui.allocate_ui_with_layout(egui::vec2(136.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(136.0);
+                    ui.add(egui::Label::new(texture::short_name(&p.name)).truncate()).on_hover_text(&p.name);
+                });
+                egui::ComboBox::from_id_salt(("place", i)).width(110.0).selected_text(label(now)).show_ui(ui, |ui| {
+                    for c in choices {
+                        let mut a = self.options.arrange.clone();
+                        for id in &p.ids {
+                            match c {
+                                Some(c) => a.insert(*id, c),
+                                None => a.remove(id),
+                            };
+                        }
+                        let fits = texture::slots(&v, &used, &a) <= TOWER_MAX_MATERIALS;
+                        let r = ui.add_enabled(fits, egui::Button::selectable(c == now, label(c))).on_disabled_hover_text(format!("All {TOWER_MAX_MATERIALS} materials are taken. Free one by grouping parts."));
+                        if r.clicked() {
+                            self.options.arrange = a;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if row.response.contains_pointer() {
+                mark = Some(i);
+            }
+        }
+        self.shot.mark = mark;
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.heading("VRoid to Tower Unite");
@@ -254,13 +336,13 @@ impl App {
                     ui.label(v);
                     ui.end_row();
                 };
-                row("Vertices", format!("{} of {TOWER_MAX_VERTS}{}", m.mesh.pos.len(), if m.simplified { format!(" (was {})", m.source_verts) } else { String::new() }));
+                row("Vertices", format!("{} of {TOWER_MAX_VERTS}{}", m.mesh.pos.len(), if m.simplified || m.doubles > 0 { format!(" (was {})", m.source_verts) } else { String::new() }));
                 row("Materials", format!("{} of {TOWER_MAX_MATERIALS}", m.materials.len()));
                 row("Height", format!("{:.0} cm", m.height_cm));
                 row("Proportions", if m.length_error < 1e-4 { "unchanged".into() } else { format!("{:.2}% off", m.length_error * 100.0) });
             });
             if m.simplified {
-                ui.colored_label(WARN, "The avatar was over Tower's vertex limit, so its mesh was simplified. The face is kept intact where possible.");
+                ui.colored_label(WARN, "The avatar was over Tower's vertex limit, so its mesh was simplified, starting with the hair. The face is kept intact where possible.");
             }
             for n in &m.license_notes {
                 ui.colored_label(WARN, n);
@@ -273,6 +355,10 @@ impl App {
             }
         }
         ui.separator();
+        self.shot.mark = None;
+        if self.vrm.is_some() {
+            ui.collapsing("Materials", |ui| self.arrange(ui));
+        }
         ui.collapsing("Options", |ui| {
             let o = &mut self.options;
             ui.add(egui::Slider::new(&mut o.max_verts, 5000..=TOWER_MAX_VERTS).step_by(500.0).text("vertices"))
@@ -284,6 +370,7 @@ impl App {
             }).response.on_hover_text("Largest texture. Tower's limit is 40 MB for the whole model.");
             ui.checkbox(&mut o.backfaces, "Add inner sides to cloth and hair").on_hover_text("Tower draws surfaces from one side only. Without this you can see through skirts and hair from behind.");
             ui.checkbox(&mut o.remove_hidden, "Remove surface hidden under clothes").on_hover_text("VRoid stacks skin and clothes less than a millimetre apart, so covered skin can poke through when the avatar moves. Skin near openings and hems is kept, tucked in slightly.");
+            ui.checkbox(&mut o.remove_mouth, "Remove the inside of the mouth").on_hover_text("Tower avatars can't open their mouth, so it is never seen. It is kept if the avatar's neutral face has an open mouth.");
             ui.checkbox(&mut o.normal_maps, "Export normal maps");
             ui.add_enabled(o.normal_maps, egui::Checkbox::new(&mut o.flip_green, "Unreal-style normal maps")).on_hover_text("Turn off if bumps look inverted in Tower.");
             ui.checkbox(&mut o.forearm_twist, "Use forearm twist bones").on_hover_text("Reduces pinching at the wrist, but changes the original forearm weights.");

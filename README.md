@@ -22,10 +22,21 @@ Step 4 can't be automated: the importer that makes Tower's own `.model` files on
 | The official v3 skeleton, with its bone names and angles | Fits that skeleton to your avatar. Every bone length comes from the avatar, so proportions don't change. Arms, legs and fingers are rotated slightly into Tower's T-pose. |
 | Weights on those bones only | Humanoid weights are carried over as they are. Hair, skirt and accessory weights go to the body bone they hang from. |
 | No clipping between clothes and skin | VRoid stacks layers less than a millimetre apart. Skin that is always covered is removed, and covered skin near hems and openings is tucked in up to a few millimetres. Turn off with "Remove surface hidden under clothes". |
-| At most 30,000 vertices | Removes fully transparent triangles, then simplifies only if still needed. The face is protected, stacked clothes are left alone while hair can absorb the reduction, and remaining vertices keep their exact weights. |
-| At most 10 materials | Merges the smallest ones into a texture atlas. |
+| At most 30,000 vertices | Removes parts nobody can see: transparent triangles, covered skin and the inside of a closed mouth. If that isn't enough, it merges doubles (same place, same material, same spot of the texture), then thins out hair, and only then simplifies the rest. The face is kept intact where possible, and remaining vertices keep their exact weights. |
+| At most 10 materials | Merges the smallest ones into a texture atlas, or arranges them the way you choose (see below). |
+| No facial animation | Uses the avatar's neutral expression. |
 | One-sided surfaces | Adds inner faces to cloth and hair where they can be seen. |
 | `<Material>_Diffuse.png` / `_Normal.png`, square, power of two | Bakes colour tints and writes the files next to the `.dae`. |
+
+## Choosing which materials are merged
+
+In Tower Unite, effects such as glow or shine apply to a whole material. Open **Materials** in the app to decide what shares one:
+
+- **On its own**: the part gets a Tower material to itself.
+- **Group A, B, ...**: parts in the same group share one material, and nothing else joins them.
+- **Auto**: the app fits the part into whatever is left of the 10 materials.
+
+Point at a row to highlight that part on the avatar. Choices that would go over the limit are greyed out.
 
 ## Spring bones
 
@@ -38,6 +49,7 @@ Facial expressions, MToon shading and outlines are not carried over either.
 ## Command line
 
 `vroid2tower-cli.exe avatar.vrm [output folder]` does the same thing. Run it with `--help` for options, including `--preview sheet.png`.
+To arrange materials: `--list-materials`, then for example `--own Tops --group Shoes,Bottoms`.
 
 ## Build
 

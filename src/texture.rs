@@ -3,7 +3,7 @@
 use crate::vrm::{Alpha, Material, Vrm};
 use anyhow::{Result, bail};
 use image::{Rgba, RgbaImage, imageops};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct OutMaterial {
     pub name: String,
@@ -13,12 +13,62 @@ pub struct OutMaterial {
     pub diffuse: RgbaImage,
     pub normal: Option<RgbaImage>,
     pub sources: Vec<String>,
+    /// The same as indices into the avatar's materials.
+    pub source_ids: Vec<usize>,
+}
+
+/// Where the user wants a VRM material to go. Materials without an entry are arranged automatically.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Place {
+    /// A Tower material of its own.
+    Own,
+    /// Together with everything else in this group (0 = A) and nothing more.
+    Group(u8),
+}
+pub type Arrangement = BTreeMap<usize, Place>;
+
+pub fn group_name(g: u8) -> String {
+    format!("Group {}", (b'A' + g % 26) as char)
+}
+
+/// VRM materials that are the same to Tower, and so always travel together.
+pub struct Part {
+    pub name: String,
+    pub ids: Vec<usize>,
+}
+
+fn look(m: &Material) -> (Option<usize>, Option<usize>, [u32; 4], Alpha) {
+    (m.base_image, m.normal_image, m.color.map(f32::to_bits), m.alpha)
+}
+
+/// The rows to choose from, given which materials are in use. Exporters like to write the same
+/// material many times; those count once.
+pub fn parts(vrm: &Vrm, used: &BTreeSet<usize>) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for &i in used.iter().filter(|i| **i < vrm.materials.len()) {
+        let m = &vrm.materials[i];
+        match out.iter_mut().find(|p| p.name == m.name && look(&vrm.materials[p.ids[0]]) == look(m)) {
+            Some(p) => p.ids.push(i),
+            None => out.push(Part { name: m.name.clone(), ids: vec![i] }),
+        }
+    }
+    out
+}
+
+/// Tower materials an arrangement needs at the very least.
+pub fn slots(vrm: &Vrm, used: &BTreeSet<usize>, a: &Arrangement) -> usize {
+    let parts = parts(vrm, used);
+    let own = parts.iter().filter(|p| a.get(&p.ids[0]) == Some(&Place::Own)).count();
+    let groups: BTreeSet<_> = parts.iter().filter_map(|p| a.get(&p.ids[0]).filter(|x| **x != Place::Own)).collect();
+    own + groups.len() + parts.iter().any(|p| !a.contains_key(&p.ids[0])) as usize
 }
 
 /// One distinct look; several VRM materials can share it.
 struct Unit {
     mat: usize,
     names: Vec<String>,
+    ids: Vec<usize>,
+    place: Option<Place>,
     class: Alpha,
     normal: Option<usize>,
     lo: [f32; 2],
@@ -128,12 +178,30 @@ fn clean(name: &str) -> String {
     if n.is_empty() { "Material".into() } else { n.chars().take(48).collect() }
 }
 
+/// VRoid's "N00_010_01_Onepiece_00_CLOTH_03 (Instance)" as "Onepiece CLOTH 03".
+pub fn short_name(name: &str) -> String {
+    let all: Vec<&str> = name.trim_end_matches("(Instance)").trim().split('_').filter(|s| !s.is_empty()).collect();
+    let code = |s: &str| s.trim_start_matches(['N', 'F', 'M']).chars().all(|c| c.is_ascii_digit());
+    let start = all.iter().position(|s| !code(s)).unwrap_or(0);
+    let out = all[start..].iter().filter(|s| **s != "00").copied().collect::<Vec<_>>().join(" ");
+    if out.is_empty() { name.to_string() } else { out }
+}
+
 /// Returns the new materials and, per vertex, the index of its new material.
-pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, normals: bool, flip_green: bool) -> Result<(Vec<OutMaterial>, Vec<usize>)> {
+pub fn build(
+    vrm: &Vrm,
+    mesh: UvMesh,
+    max_materials: usize,
+    max_size: u32,
+    normals: bool,
+    flip_green: bool,
+    arrange: &Arrangement,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<OutMaterial>, Vec<usize>)> {
     // 1. Collapse materials that look identical once shaders are out of the picture.
     let mut units: Vec<Unit> = Vec::new();
     let mut unit_of: HashMap<usize, usize> = HashMap::new();
-    let mut by_key: HashMap<(Option<usize>, Option<usize>, [u32; 4], Alpha), usize> = HashMap::new();
+    let mut by_key = HashMap::new();
     let mut flat: HashMap<usize, bool> = HashMap::new();
     let mut hist: HashMap<usize, [u64; 3]> = HashMap::new();
     for t in mesh.tris {
@@ -166,13 +234,14 @@ pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, norma
             !*flat.entry(*i).or_insert_with(|| vrm.images[*i].as_ref().is_none_or(is_flat))
         });
         let class = mat.map_or(Alpha::Opaque, |m| m.alpha);
-        let key = (mat.and_then(|m| m.base_image), normal, mat.map_or([0; 4], |m| m.color.map(f32::to_bits)), class);
+        let key = (mat.and_then(|m| m.base_image), normal, mat.map_or([0; 4], |m| m.color.map(f32::to_bits)), class, arrange.get(&m).map(|p| (*p, mat.map(|m| m.name.as_str()))));
         let name = mat.map_or("Material".to_string(), |m| m.name.clone());
         let u = *by_key.entry(key).or_insert_with(|| {
-            units.push(Unit { mat: m, names: vec![], class, normal, lo: [f32::MAX; 2], hi: [f32::MIN; 2] });
+            units.push(Unit { mat: m, names: vec![], ids: vec![], place: arrange.get(&m).copied(), class, normal, lo: [f32::MAX; 2], hi: [f32::MIN; 2] });
             units.len() - 1
         });
         units[u].names.push(name);
+        units[u].ids.push(m);
         unit_of.insert(m, u);
     }
     // Translucent disables shading and sorts badly in Tower, so only truly see-through
@@ -202,9 +271,31 @@ pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, norma
     };
     // Solid parts can share a Masked atlas (their alpha is just 1); see-through ones can't.
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut excess = units.len().saturating_sub(max_materials.max(2));
+    // What the user asked for comes first; the rest shares what is left.
+    let mut chosen: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (i, u) in units.iter().enumerate() {
+        match u.place {
+            Some(Place::Own) => groups.push(vec![i]),
+            Some(Place::Group(g)) => chosen.entry(g).or_default().push(i),
+            None => {}
+        }
+    }
+    let group_of: Vec<u8> = chosen.keys().copied().collect();
+    let first_group = groups.len();
+    groups.extend(chosen.into_values());
+    let auto: Vec<usize> = (0..units.len()).filter(|&i| units[i].place.is_none()).collect();
+    if groups.len() + !auto.is_empty() as usize > max_materials {
+        bail!("this arrangement needs more than Tower's {max_materials} materials; put some parts together in a group");
+    }
+    let room = max_materials - groups.len();
+    let is_blend = |u: usize| units[u].class == Alpha::Blend;
+    if auto.len() > room && room == 1 {
+        groups.push(auto.clone());
+    }
+    let auto = if auto.len() > room && room == 1 { vec![] } else { auto };
+    let mut excess = auto.len().saturating_sub(room);
     for blend in [false, true] {
-        let mut c: Vec<usize> = (0..units.len()).filter(|&i| (units[i].class == Alpha::Blend) == blend).collect();
+        let mut c: Vec<usize> = auto.iter().copied().filter(|&i| is_blend(i) == blend).collect();
         c.sort_by(|a, b| texels(&units[*a]).total_cmp(&texels(&units[*b])));
         let k = if excess > 0 { (excess + 1).min(c.len()) } else { 0 };
         if k > 1 {
@@ -213,11 +304,25 @@ pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, norma
         }
         groups.extend(c.into_iter().map(|u| vec![u]));
     }
+    // One material has one transparency mode. Shading everything as see-through would look far
+    // worse than a hard edge on the see-through part.
+    for g in &groups {
+        if g.iter().any(|&u| units[u].class == Alpha::Blend) && g.iter().any(|&u| units[u].class != Alpha::Blend) {
+            for &u in g.iter().filter(|&&u| units[u].class == Alpha::Blend) {
+                notes.push(format!("{} is see-through but shares a material with solid parts, so it gets hard edges. Put it on its own to keep it see-through.", clean(&units[u].names[0])));
+            }
+            for &u in g {
+                if units[u].class == Alpha::Blend {
+                    units[u].class = Alpha::Mask;
+                }
+            }
+        }
+    }
 
     // 3. Bake.
     let mut out: Vec<OutMaterial> = Vec::new();
     let mut place: HashMap<usize, (usize, Option<[f32; 4]>)> = HashMap::new(); // unit -> (material, uv scale/offset)
-    for g in &groups {
+    for (gi, g) in groups.iter().enumerate() {
         let class = g.iter().map(|&u| units[u].class).max().unwrap();
         let solid = |u: &Unit| u.class == Alpha::Opaque;
         let mode = match class {
@@ -225,7 +330,12 @@ pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, norma
             Alpha::Mask => "Masked",
             Alpha::Blend => "Translucent",
         };
-        let mut name = if g.len() == 1 { clean(&units[g[0]].names[0]) } else { format!("Atlas_{mode}") };
+        let letter = gi.checked_sub(first_group).and_then(|i| group_of.get(i));
+        let mut name = match letter {
+            Some(l) => group_name(*l).replace(' ', "_"),
+            None if g.len() == 1 => clean(&units[g[0]].names[0]),
+            None => format!("Atlas_{mode}"),
+        };
         let base = name.clone();
         let mut n = 2;
         while out.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
@@ -329,6 +439,7 @@ pub fn build(vrm: &Vrm, mesh: UvMesh, max_materials: usize, max_size: u32, norma
             diffuse,
             normal,
             sources: g.iter().flat_map(|&u| units[u].names.clone()).collect(),
+            source_ids: g.iter().flat_map(|&u| units[u].ids.clone()).collect(),
         });
     }
     let mut vert_out = vec![0; mesh.uv.len()];

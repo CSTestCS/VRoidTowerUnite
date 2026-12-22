@@ -1,7 +1,8 @@
 //! End-to-end tests on a synthetic avatar, so no third-party model has to live in the repo.
 use glam::DVec3;
 use serde_json::{Value, json};
-use vroid2tower::convert::{Model, Options, POSES, convert};
+use vroid2tower::convert::{Mesh, Model, Options, POSES, convert};
+use vroid2tower::texture::Place;
 use vroid2tower::{dae, rig_data::BONES};
 
 struct Spec {
@@ -11,11 +12,14 @@ struct Spec {
     materials: usize,
     chest: bool,
     arm_droop: f64,
+    /// Turns the bone markers into the inside of a mouth of this size, and gives the mesh a
+    /// neutral expression that moves everything 5 cm sideways.
+    mouth: Option<f64>,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { v1: true, grid: 6, materials: 2, chest: true, arm_droop: 0.0 }
+        Spec { v1: true, grid: 6, materials: 2, chest: true, arm_droop: 0.0, mouth: None }
     }
 }
 
@@ -70,7 +74,7 @@ fn avatar(s: &Spec) -> Vec<u8> {
     for (i, (_, _, p)) in names.iter().enumerate() {
         let b = pos.len() as u32;
         for d in [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]] {
-            pos.push(*p + DVec3::from(d));
+            pos.push(*p + DVec3::from(d) * s.mouth.map_or(1.0, |m| m * 100.0));
             joint.push(i);
             uv.push([0.2 + d[0] as f32 * 10.0, 0.2 + d[1] as f32 * 10.0]);
         }
@@ -117,12 +121,13 @@ fn avatar(s: &Spec) -> Vec<u8> {
     let aw = push(f32s(&[0.5, 0.0, 0.0, 0.0].repeat(n)), n, 5126, "VEC4");
     let ibm: Vec<f64> = names.iter().flat_map(|n| glam::DMat4::from_translation(-n.2).to_cols_array()).collect();
     let ab = push(f32s(&ibm), names.len(), 5126, "MAT4");
+    let shift = push(f32s(&[0.05 * flip, 0.0, 0.0].repeat(n)), n, 5126, "VEC3");
     let mut prims = vec![];
     let sheet = &tris[bone_tris..];
     let per = sheet.len().div_ceil(s.materials - 1).max(1);
     for (m, t) in std::iter::once(&tris[..bone_tris]).chain(sheet.chunks(per)).enumerate() {
         let ai = push(t.iter().flatten().flat_map(|i| i.to_le_bytes()).collect(), t.len() * 3, 5125, "SCALAR");
-        prims.push(json!({"attributes": {"POSITION": ap, "TEXCOORD_0": au, "JOINTS_0": aj, "WEIGHTS_0": aw}, "indices": ai, "material": m}));
+        prims.push(json!({"attributes": {"POSITION": ap, "TEXCOORD_0": au, "JOINTS_0": aj, "WEIGHTS_0": aw}, "indices": ai, "material": m, "targets": if s.mouth.is_some() { json!([{"POSITION": aw}, {"POSITION": shift}]) } else { json!([]) }}));
     }
     // Image: left 95% opaque, right edge fully transparent.
     let img = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([x as u8 * 4, y as u8 * 4, 90, if x < 40 { 255 } else { 0 }]));
@@ -159,6 +164,15 @@ fn avatar(s: &Spec) -> Vec<u8> {
         .map(|i| json!({"name": format!("Mat {i} (Instance)"), "alphaMode": if i == 0 { "OPAQUE" } else { "MASK" }, "doubleSided": i > 0,
             "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "baseColorFactor": [1.0, 1.0 - i as f64 * 0.03, 1.0, 1.0]}}))
         .collect();
+    let (mut ext, mut mats) = (ext, mats);
+    if s.mouth.is_some() {
+        mats[0]["name"] = json!("N00_000_00_FaceMouth_00_FACE (Instance)");
+        if s.v1 {
+            ext["VRMC_vrm"]["expressions"] = json!({"preset": {"neutral": {"morphTargetBinds": [{"node": names.len(), "index": 1, "weight": 1.0}]}}});
+        } else {
+            ext["VRM"]["blendShapeMaster"] = json!({"blendShapeGroups": [{"presetName": "neutral", "binds": [{"mesh": 0, "index": 1, "weight": 100}]}]});
+        }
+    }
     let doc = json!({"asset": {"version": "2.0"}, "nodes": nodes, "meshes": [{"primitives": prims}],
         "skins": [{"joints": (0..names.len()).collect::<Vec<_>>(), "inverseBindMatrices": ab}],
         "materials": mats, "textures": [{"source": 0}], "images": [{"bufferView": img_view, "mimeType": "image/png"}],
@@ -385,4 +399,89 @@ fn skin_stays_under_cloth_that_moves_separately() {
     let (_, _, _, l) = skin_under_cloth(|_, _| 0.07, 2);
     assert!(l.hidden.iter().all(|h| !h));
     assert!(l.tuck.iter().all(|t| *t == DVec3::ZERO));
+}
+
+fn arranged(places: &[(usize, Place)]) -> anyhow::Result<Model> {
+    let o = Options { arrange: places.iter().copied().collect(), ..Default::default() };
+    convert(&avatar(&Spec { materials: 25, grid: 30, ..Default::default() }), &o)
+}
+
+#[test]
+fn materials_are_arranged_as_asked() {
+    use Place::*;
+    let m = arranged(&[(3, Own), (4, Group(0)), (5, Group(0)), (6, Group(2)), (7, Group(2)), (8, Group(2))]).unwrap();
+    check(&m);
+    let with = |i: usize| m.materials.iter().find(|t| t.source_ids.contains(&i)).unwrap().source_ids.clone();
+    assert_eq!(with(3), [3]);
+    assert_eq!(with(4), [4, 5]);
+    assert_eq!(with(6), [6, 7, 8]);
+    assert!(m.materials.iter().any(|t| t.name == "Group_A") && m.materials.iter().any(|t| t.name == "Group_C"));
+    // Every triangle still belongs to the output material its source went to.
+    for (src, mat) in m.mesh.src.iter().zip(&m.mesh.mat) {
+        assert!(m.materials[*mat].source_ids.contains(src));
+    }
+}
+
+#[test]
+fn arrangements_never_exceed_the_limit() {
+    let own = |n: usize| (1..=n).map(|i| (i, Place::Own)).collect::<Vec<_>>();
+    let m = arranged(&own(9)).unwrap();
+    check(&m);
+    assert_eq!(m.materials.len(), 10);
+    assert!(arranged(&own(10)).is_err_and(|e| e.to_string().contains("more than Tower's 10")));
+}
+
+fn mesh(rows: &[([f64; 3], [f64; 3], [f32; 2], usize, usize)]) -> Mesh {
+    // position, normal, uv, source material, bone; one far-off corner pair per vertex makes it a triangle
+    let mut m = Mesh::default();
+    for (k, (p, n, uv, src, bone)) in rows.iter().enumerate() {
+        for c in 0..3 {
+            m.pos.push(DVec3::from(*p) + DVec3::new(0.0, c as f64 * (k + 1) as f64, (c * c) as f64));
+            m.normal.push(DVec3::from(*n));
+            m.uv.push(*uv);
+            m.src.push(*src);
+            m.mat.push(0);
+            m.weights.push(vec![(*bone, 1.0)]);
+        }
+        let b = k as u32 * 3;
+        m.tris.push([b, b + 1, b + 2]);
+    }
+    m
+}
+
+#[test]
+fn only_true_doubles_are_merged() {
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let o = [0.0; 3];
+    let joined = |b, hair| {
+        let mut m = mesh(&[(o, x, [0.1, 0.1], 1, 0), b]);
+        m.merge_doubles(&[hair; 6], DVec3::new(0.0, -5.0, 0.0));
+        (m.tris[0][0] == m.tris[1][0]).then(|| m.normal[0])
+    };
+    let n = joined((o, y, [0.1, 0.1], 1, 0), false).expect("same spot, same material");
+    assert!((n - DVec3::new(1.0, 1.0, 0.0).normalize()).length() < 1e-9);
+    assert_eq!(joined((o, y, [0.1, 0.1], 1, 0), true), Some(DVec3::Y), "hair keeps its outer side's shading");
+    assert!(joined((o, y, [0.1, 0.1], 2, 0), false).is_none(), "another material, even in the same atlas");
+    assert!(joined((o, y, [0.3, 0.1], 1, 0), false).is_none(), "texture seam");
+    assert!(joined((o, y, [0.1, 0.1], 1, 1), false).is_none(), "moves with another bone");
+    assert!(joined(([0.05, 0.0, 0.0], y, [0.1, 0.1], 1, 0), false).is_none(), "half a millimetre apart");
+    assert!(joined((o, [-1.0, 0.0, 0.0], [0.1, 0.1], 1, 0), false).is_none(), "two sides of a sheet");
+}
+
+#[test]
+fn face_is_neutral_and_closed_mouths_are_emptied() {
+    for v1 in [true, false] {
+        let middle = |mouth| {
+            let m = convert(&avatar(&Spec { v1, mouth, ..Default::default() }), &Options::default()).unwrap();
+            let sheet: Vec<f64> = (0..m.mesh.pos.len()).filter(|&i| m.mesh.src[i] == 1).map(|i| m.mesh.pos[i].x).collect();
+            (sheet.iter().sum::<f64>() / sheet.len() as f64, m)
+        };
+        let (plain, _) = middle(None);
+        let (closed, m) = middle(Some(0.0005));
+        assert!((closed - plain - 5.0).abs() < 0.01, "neutral expression applied: {plain} -> {closed}");
+        assert!(m.mouth_removed && !m.mesh.src.contains(&0));
+        let (_, m) = middle(Some(0.03));
+        assert!(!m.mouth_removed && m.mesh.src.contains(&0), "an open mouth would leave a hole");
+        assert!(m.notes.iter().any(|n| n.contains("mouth")));
+    }
 }

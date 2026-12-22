@@ -285,10 +285,33 @@ pub fn load(data: &[u8]) -> Result<Vrm> {
         });
     }
 
+    // Morphs of the neutral expression: ((node, mesh), target) -> weight. VRoid's plain mesh is
+    // not quite its neutral face; the expression is.
+    let mut neutral: Vec<(Option<usize>, Option<usize>, usize, f64)> = Vec::new();
+    for b in arr(&v1["expressions"]["preset"]["neutral"], "morphTargetBinds") {
+        if let (Some(n), Some(i)) = (idx(&b["node"]), idx(&b["index"])) {
+            neutral.push((Some(n), None, i, b["weight"].as_f64().unwrap_or(0.0)));
+        }
+    }
+    for g in arr(&v0["blendShapeMaster"], "blendShapeGroups").iter().filter(|g| g["presetName"].as_str().is_some_and(|p| p.eq_ignore_ascii_case("neutral"))) {
+        for b in arr(g, "binds") {
+            if let (Some(m), Some(i)) = (idx(&b["mesh"]), idx(&b["index"])) {
+                neutral.push((None, Some(m), i, b["weight"].as_f64().unwrap_or(0.0) / 100.0));
+            }
+        }
+    }
+
     let mut prims = Vec::new();
     for (ni, node) in nodes.iter().enumerate() {
         let Some(mi) = node.mesh else { continue };
         let mesh = json["meshes"].get(mi).context("mesh index out of range")?;
+        let mut morphs: Vec<(usize, f64)> = neutral.iter().filter(|b| b.0.is_none_or(|n| n == ni) && b.1.is_none_or(|m| m == mi)).map(|b| (b.2, b.3)).collect();
+        if morphs.is_empty() {
+            // No neutral expression: the pose the file itself starts in.
+            let start = if arr(&json["nodes"][ni], "weights").is_empty() { arr(mesh, "weights") } else { arr(&json["nodes"][ni], "weights") };
+            morphs = start.iter().enumerate().map(|(i, w)| (i, w.as_f64().unwrap_or(0.0))).collect();
+        }
+        morphs.retain(|m| m.1.abs() > 1e-6);
         let skin = match node.skin {
             Some(s) => {
                 let s = json["skins"].get(s).context("skin index out of range")?;
@@ -323,6 +346,18 @@ pub fn load(data: &[u8]) -> Result<Vrm> {
                     e.insert(r.accessor(a)?);
                 }
             }
+            let targets = arr(p, "targets");
+            for (t, _) in &morphs {
+                for a in ["POSITION", "NORMAL"].iter().filter_map(|k| idx(&targets.get(*t)?[*k])) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(a) {
+                        e.insert(r.accessor(a)?);
+                    }
+                }
+            }
+            let morph = |k: &str, i: usize| -> DVec3 {
+                let part = |(t, w): &(usize, f64)| Some(DVec3::from_slice(&cache.get(&idx(&targets.get(*t)?[k])?)?.get(i)?[..3]) * *w);
+                morphs.iter().filter_map(part).sum()
+            };
             let get = |k: &str| idx(&at[k]).and_then(|a| cache.get(&a));
             let pos = get("POSITION").context("mesh without positions")?;
             let all: Vec<u32> = match idx(&p["indices"]) {
@@ -355,8 +390,8 @@ pub fn load(data: &[u8]) -> Result<Vrm> {
             };
             let (normals, uvs) = (get("NORMAL"), get(&uv_name));
             for &i in &used {
-                let p0 = DVec3::from_slice(&pos[i]);
-                let n0 = normals.and_then(|n| n.get(i)).map_or(DVec3::ZERO, |n| DVec3::from_slice(n));
+                let p0 = DVec3::from_slice(&pos[i]) + morph("POSITION", i);
+                let n0 = normals.and_then(|n| n.get(i)).map_or(DVec3::ZERO, |n| DVec3::from_slice(n) + morph("NORMAL", i));
                 let mut inf: Vec<(usize, f64)> = Vec::new();
                 let mut m = DMat4::ZERO;
                 if let Some((joints, ibm)) = &skin {

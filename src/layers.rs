@@ -136,10 +136,9 @@ fn closest(c: &[DVec3; 3], p: DVec3) -> (DVec3, DVec3) {
     (best.1, best.2)
 }
 
-/// Looks at the avatar from all around, with and without the hidden parts. Where leaving
-/// something out opens a view deeper into the model (rather than onto the layer that covers
-/// it), it is needed after all.
-fn reveal(vrm: &Vrm, m: &Surface, piece: &[usize], hidden: &mut [bool]) {
+/// Small copies of the avatar's textures, good enough to tell solid from cut out. One extra
+/// solid entry at the end stands for "no material".
+pub fn masks(vrm: &Vrm) -> (Vec<RgbaImage>, Vec<f32>) {
     let blank = RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
     let images: Vec<RgbaImage> = vrm
         .materials
@@ -151,6 +150,14 @@ fn reveal(vrm: &Vrm, m: &Surface, piece: &[usize], hidden: &mut [bool]) {
         .chain([blank.clone()])
         .collect();
     let cutoff: Vec<f32> = vrm.materials.iter().map(|x| if x.alpha == Alpha::Blend { 0.05 } else { x.cutoff.min(0.99) }).chain([0.0]).collect();
+    (images, cutoff)
+}
+
+/// Looks at the avatar from all around, with and without the hidden parts. Where leaving
+/// something out opens a view deeper into the model (rather than onto the layer that covers
+/// it), it is needed after all.
+fn reveal(vrm: &Vrm, m: &Surface, piece: &[usize], hidden: &mut [bool]) {
+    let (images, cutoff) = masks(vrm);
     let mat_of = |t: &[u32; 3]| m.mat[t[0] as usize].min(vrm.materials.len());
     let all: Vec<usize> = m.tris.iter().map(mat_of).collect();
     let kept_ids: Vec<usize> = (0..m.tris.len()).filter(|&t| !hidden[t]).collect();

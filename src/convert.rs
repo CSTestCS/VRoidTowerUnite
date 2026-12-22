@@ -2,11 +2,11 @@
 use crate::layers::{self, Surface};
 use crate::render::{self, Scene, View};
 use crate::rig::{self, Bone};
-use crate::texture::{self, OutMaterial, UvMesh};
+use crate::texture::{self, Arrangement, OutMaterial, UvMesh};
 use crate::vrm::{self, Alpha, Vrm};
 use anyhow::{Result, bail};
 use glam::{DMat3, DVec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Limits from https://www.towerunite.com/guides/wk_rules.html#model-limits
 pub const TOWER_MAX_VERTS: usize = 30_000;
@@ -20,6 +20,10 @@ pub struct Options {
     pub backfaces: bool,
     /// Remove surface that is always covered by another layer, so it can't clip through.
     pub remove_hidden: bool,
+    /// Remove the inside of the mouth: Tower can't open it.
+    pub remove_mouth: bool,
+    /// Which materials to keep apart or put together.
+    pub arrange: Arrangement,
     pub normal_maps: bool,
     pub flip_green: bool,
     pub forearm_twist: bool,
@@ -33,6 +37,8 @@ impl Default for Options {
             max_texture: 1024,
             backfaces: true,
             remove_hidden: true,
+            remove_mouth: true,
+            arrange: Arrangement::new(),
             normal_maps: true,
             flip_green: true,
             forearm_twist: false,
@@ -49,6 +55,8 @@ pub struct Mesh {
     /// (bone, weight), heaviest first, summing to 1.
     pub weights: Vec<Vec<(usize, f64)>>,
     pub mat: Vec<usize>,
+    /// Material in the avatar; only vertices that share it are ever merged.
+    pub src: Vec<usize>,
     pub tris: Vec<[u32; 3]>,
 }
 
@@ -66,6 +74,9 @@ pub struct Model {
     pub simplified: bool,
     /// Triangles removed because another layer always covers them.
     pub hidden_tris: usize,
+    /// Vertices saved by merging doubles.
+    pub doubles: usize,
+    pub mouth_removed: bool,
     pub spring_bones: usize,
     pub springs_kept: usize,
     pub length_error: f64,
@@ -84,6 +95,7 @@ impl Mesh {
                 key.extend(self.normal[i].to_array().map(|v| (v * 1e4).round() as i64 as u64));
                 key.extend(self.uv[i].map(|v| v.to_bits() as u64));
                 key.push(self.mat[i] as u64);
+                key.push(self.src[i] as u64);
                 key.extend(self.weights[i].iter().flat_map(|w| [w.0 as u64, (w.1 * 1e5).round() as u64]));
                 *seen.entry(key).or_insert_with(|| {
                     out.pos.push(self.pos[i]);
@@ -91,6 +103,7 @@ impl Mesh {
                     out.uv.push(self.uv[i]);
                     out.weights.push(self.weights[i].clone());
                     out.mat.push(self.mat[i]);
+                    out.src.push(self.src[i]);
                     out.pos.len() as u32 - 1
                 })
             });
@@ -101,8 +114,42 @@ impl Mesh {
         *self = out;
     }
 
-    fn used(&self, tris: &[[u32; 3]]) -> usize {
-        tris.iter().flatten().collect::<HashSet<_>>().len()
+    /// Joins vertices in the same place that belong to the same material and the same spot of
+    /// its texture, and move the same way. They only differ in shading direction, which is
+    /// averaged, except on `hair`: there the side facing away from `head` is the one people see,
+    /// and blending in the inner side would draw a dark edge along every strand. Vertices of different materials never meet here, however close they are, and
+    /// neither do the two sides of a texture seam: one vertex can't be in two spots.
+    pub fn merge_doubles(&mut self, hair: &[bool], head: DVec3) {
+        let mut sets: HashMap<Vec<i64>, Vec<u32>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for &v in self.tris.iter().flatten().filter(|v| seen.insert(**v)) {
+            let i = v as usize;
+            let mut key: Vec<i64> = self.pos[i].to_array().map(|x| (x * 500.0).round() as i64).to_vec();
+            key.extend(self.uv[i].map(|x| (x as f64 * 8192.0).round() as i64));
+            key.extend([self.src[i] as i64, self.mat[i] as i64]);
+            let mut w: Vec<[i64; 2]> = self.weights[i].iter().map(|w| [w.0 as i64, (w.1 * 100.0).round() as i64]).filter(|w| w[1] > 0).collect();
+            w.sort();
+            key.extend(w.iter().flatten());
+            sets.entry(key).or_default().push(v);
+        }
+        let mut to: HashMap<u32, u32> = HashMap::new();
+        for s in sets.values().filter(|s| s.len() > 1) {
+            let n: DVec3 = s.iter().map(|&i| self.normal[i as usize]).sum();
+            // Back to back: two sides of one sheet, which need opposite directions.
+            if n.length() < 0.02 * s.len() as f64 {
+                continue;
+            }
+            let first = s[0] as usize;
+            let out = self.pos[first] - head;
+            self.normal[first] = if hair[first] {
+                s.iter().map(|&i| self.normal[i as usize]).max_by(|a, b| a.dot(out).total_cmp(&b.dot(out))).unwrap()
+            } else {
+                n.normalize()
+            };
+            to.extend(s[1..].iter().map(|&i| (i, s[0])));
+        }
+        self.tris.iter_mut().flatten().for_each(|i| *i = to.get(i).copied().unwrap_or(*i));
+        self.tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
     }
 
     pub fn tri_mat(&self) -> Vec<usize> {
@@ -110,10 +157,50 @@ impl Mesh {
     }
 }
 
-/// Collapses edges until the vertex budget is met. Surviving vertices are untouched
-/// originals, so their weights and UVs stay exact. `locked` vertices never move, and
-/// `stacked` ones (close to another layer) only when the rest can't absorb the reduction.
-fn simplify(m: &Mesh, locked: &[bool], stacked: &[bool], target_verts: usize) -> Vec<[u32; 3]> {
+/// Hair is thinned to this share of its vertices before anything else is touched.
+const HAIR_FLOOR: f64 = 0.6;
+
+fn used(tris: &[[u32; 3]]) -> usize {
+    tris.iter().flatten().collect::<HashSet<_>>().len()
+}
+
+/// VRoid's names; other exporters tend to stick to them or to plain English.
+fn is_hair(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("hair")
+}
+fn is_mouth(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("facemouth")
+}
+
+/// Materials that end up on the model, so the ones there are to arrange.
+pub fn used_materials(v: &Vrm, opt: &Options) -> BTreeSet<usize> {
+    v.prims.iter().filter(|p| !p.indices.is_empty()).filter_map(|p| p.material).filter(|&i| !(opt.remove_mouth && is_mouth(&v.materials[i].name))).collect()
+}
+
+/// Whether one can look into the mouth from outside.
+fn mouth_open(v: &Vrm, m: &Mesh, src_mat: &[usize], inside: &[bool]) -> bool {
+    let (images, cutoff) = crate::layers::masks(v);
+    let mat: Vec<usize> = m.tris.iter().map(|t| src_mat[t[0] as usize].min(v.materials.len())).collect();
+    let s = Scene { pos: &m.pos, uv: &m.uv, tris: &m.tris, mat: &mat, textures: &images, cutoff: &cutoff };
+    let spots: Vec<DVec3> = m.tris.iter().zip(inside).filter(|x| *x.1).flat_map(|x| x.0.map(|i| m.pos[i as usize])).collect();
+    let (lo, hi) = render::bounds(&spots);
+    let px = 20.0;
+    [-0.9f64, -0.45, 0.0, 0.45, 0.9].iter().any(|yaw| {
+        [-0.4, 0.0, 0.4].iter().any(|pitch| {
+            let view = View { rot: render::view_rot(*yaw, *pitch), center: (lo + hi) / 2.0, px_per_cm: px, w: 400, h: 400 };
+            let mut seen = 0;
+            let mut front = vec![false; view.w * view.h];
+            render::rasterise(&s, &view, |_| false, |i, t, _, _| front[i] = inside[t]);
+            front.iter().for_each(|f| seen += *f as usize);
+            seen as f64 / (px * px) > 0.4 // cm2: more than a sliver between the lips
+        })
+    })
+}
+
+/// Collapses edges until `target` vertices are left, or as few as possible without moving
+/// `locked` ones: None if that isn't enough. Surviving vertices are untouched originals, so
+/// their weights and UVs stay exact.
+fn reduce(m: &Mesh, tris: &[[u32; 3]], locked: &[bool], target: usize) -> Option<Vec<[u32; 3]>> {
     let pos: Vec<f32> = m.pos.iter().flat_map(|p| p.as_vec3().to_array()).collect();
     let attr: Vec<f32> = m
         .normal
@@ -121,58 +208,48 @@ fn simplify(m: &Mesh, locked: &[bool], stacked: &[bool], target_verts: usize) ->
         .zip(&m.uv)
         .flat_map(|(n, uv)| [n.x as f32, n.y as f32, n.z as f32, uv[0], uv[1]])
         .collect();
-    let idx: Vec<u32> = m.tris.iter().flatten().copied().collect();
+    let idx: Vec<u32> = tris.iter().flatten().copied().collect();
     let bytes: Vec<u8> = pos.iter().flat_map(|f| f.to_le_bytes()).collect();
     let data = meshopt::VertexDataAdapter::new(&bytes, 12, 0).expect("12-byte stride");
-    let run = |lock: &[bool], tris: usize| -> Vec<[u32; 3]> {
-        meshopt::simplify_with_attributes_and_locks(
-            &idx,
-            &data,
-            &attr,
-            &[0.3, 0.3, 0.3, 0.6, 0.6],
-            20,
-            lock,
-            tris * 3,
-            1.0,
-            meshopt::SimplifyOptions::None,
-            None,
-        )
-        .chunks_exact(3)
-        .map(|t| [t[0], t[1], t[2]])
-        .collect()
-    };
     // Vertices don't track triangles exactly, so search for the largest triangle count that fits.
-    let search = |lock: &[bool]| {
-        let (mut lo, mut hi) = (0, m.tris.len());
-        let mut best: Option<Vec<[u32; 3]>> = None;
-        for _ in 0..9 {
-            let mid = (lo + hi) / 2;
-            let t = run(lock, mid);
-            if m.used(&t) <= target_verts {
-                best = Some(t);
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+    let (mut lo, mut hi) = (0, tris.len());
+    let mut best = None;
+    for _ in 0..9 {
+        let mid = (lo + hi) / 2;
+        let t: Vec<[u32; 3]> =
+            meshopt::simplify_with_attributes_and_locks(&idx, &data, &attr, &[0.3, 0.3, 0.3, 0.6, 0.6], 20, locked, mid * 3, 1.0, meshopt::SimplifyOptions::None, None)
+                .chunks_exact(3)
+                .map(|t| [t[0], t[1], t[2]])
+                .collect();
+        if used(&t) <= target {
+            best = Some(t);
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        best
-    };
+    }
+    best
+}
+
+/// Reduces everything. `locked` vertices (the face) stay if at all possible, and `stacked` ones
+/// (close to another layer) while the rest can absorb the reduction.
+fn simplify(m: &Mesh, tris: &[[u32; 3]], locked: &[bool], stacked: &[bool], target: usize) -> Vec<[u32; 3]> {
     let spare = |t: &[[u32; 3]]| t.iter().flatten().filter(|&&i| !stacked[i as usize]).collect::<HashSet<_>>().len();
     let strict: Vec<bool> = locked.iter().zip(stacked).map(|(a, b)| *a || *b).collect();
-    search(&strict)
-        .filter(|t| spare(t) * 2 >= spare(&m.tris))
-        .or_else(|| search(locked))
-        .or_else(|| search(&vec![false; locked.len()]))
+    reduce(m, tris, &strict, target)
+        .filter(|t| spare(t) * 2 >= spare(tris))
+        .or_else(|| reduce(m, tris, locked, target))
+        .or_else(|| reduce(m, tris, &vec![false; locked.len()], target))
         .unwrap_or_else(|| {
             // Topology wouldn't give in (thousands of tiny pieces): cluster vertices instead.
-            let mut n = m.tris.len();
+            let bytes: Vec<u8> = m.pos.iter().flat_map(|p| p.as_vec3().to_array()).flat_map(f32::to_le_bytes).collect();
+            let data = meshopt::VertexDataAdapter::new(&bytes, 12, 0).expect("12-byte stride");
+            let idx: Vec<u32> = tris.iter().flatten().copied().collect();
+            let mut n = tris.len();
             loop {
                 n = n * 3 / 4;
-                let t: Vec<[u32; 3]> = meshopt::simplify_sloppy(&idx, &data, n * 3, 1.0, None)
-                    .chunks_exact(3)
-                    .map(|t| [t[0], t[1], t[2]])
-                    .collect();
-                if m.used(&t) <= target_verts || n < 64 {
+                let t: Vec<[u32; 3]> = meshopt::simplify_sloppy(&idx, &data, n * 3, 1.0, None).chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+                if used(&t) <= target || n < 64 {
                     return t;
                 }
             }
@@ -231,10 +308,14 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     let mut fit = rig::fit(v, opt.forearm_twist, opt.keep_springs)?;
     let mut notes = std::mem::take(&mut fit.notes);
 
+    let mouth = |i: Option<usize>| i.is_some_and(|i| is_mouth(&v.materials[i].name));
     let mut m = Mesh::default();
     let mut locked_pos: HashSet<[i64; 3]> = HashSet::new();
     let key = |p: DVec3| (p * 1e4).to_array().map(|c| c.round() as i64);
     let mut src_mat = Vec::new();
+    let hair_named = v.materials.iter().any(|m| is_hair(&m.name));
+    let head = fit.index("head");
+    let mut hair_pos: HashSet<[i64; 3]> = HashSet::new();
     let twist = ["l", "r"].map(|s| {
         let i = |n: &str| fit.index(&format!("{n}_{s}"));
         (i("lowerarm").unwrap(), i("lowerarm_twist_01"), i("lowerarm_twist_02"), i("hand").unwrap())
@@ -255,6 +336,14 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
             if p.has_morphs {
                 locked_pos.insert(key(pos));
             }
+            // Without VRoid's names, hair is what swings from the head.
+            let hair = match p.material {
+                Some(i) if hair_named => is_hair(&v.materials[i].name),
+                _ => !p.has_morphs && w.iter().any(|x| Some(x.0) == head && x.1 > 0.5) && p.influences[i].iter().any(|x| x.1 > 0.5 && v.spring_nodes.contains(&x.0)),
+            };
+            if hair {
+                hair_pos.insert(key(pos));
+            }
             m.pos.push(pos);
             m.normal.push(n);
             m.uv.push(p.uv[i]);
@@ -263,14 +352,24 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         }
         m.tris.extend(p.indices.chunks_exact(3).map(|t| [t[0] + base, t[1] + base, t[2] + base]));
     }
-    let (source_verts, source_tris) = (m.used(&m.tris), m.tris.len());
+    let (source_verts, source_tris) = (used(&m.tris), m.tris.len());
 
     m.tris = texture::cull_transparent(v, &UvMesh { uv: &mut m.uv, vert_mat: &src_mat, tris: &m.tris });
     if m.tris.is_empty() {
         bail!("nothing in this avatar is visible (all textures are transparent)");
     }
+    let mut mouth_removed = false;
+    let inside: Vec<bool> = m.tris.iter().map(|t| mouth(Some(src_mat[t[0] as usize]).filter(|i| *i < v.materials.len()))).collect();
+    if opt.remove_mouth && inside.contains(&true) && !inside.iter().all(|x| *x) {
+        if mouth_open(v, &m, &src_mat, &inside) {
+            notes.push("The inside of the mouth was kept: this avatar's neutral face has its mouth open.".into());
+        } else {
+            let mut inside = inside.iter();
+            m.tris.retain(|_| !inside.next().unwrap());
+            mouth_removed = true;
+        }
+    }
     // Hair is one big stack of strands that all move with the head: nothing to gain there.
-    let head = fit.index("head");
     let keep: Vec<bool> = m.pos.iter().zip(&m.weights).map(|(p, w)| locked_pos.contains(&key(*p)) || w.iter().any(|x| Some(x.0) == head && x.1 > 0.5)).collect();
     let found = layers::find(v, &Surface { pos: &m.pos, normal: &m.normal, uv: &m.uv, weights: &m.weights, mat: &src_mat, tris: &m.tris, keep: &keep });
     let mut hidden_tris = 0;
@@ -288,7 +387,10 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         opt.max_texture,
         opt.normal_maps,
         opt.flip_green,
+        &opt.arrange,
+        &mut notes,
     )?;
+    m.src = src_mat.clone();
     // Remember sidedness per vertex through compaction by packing it into the material id.
     m.mat = mat.iter().zip(&src_mat).map(|(m, s)| m * 2 + v.materials.get(*s).is_some_and(|x| x.double_sided) as usize).collect();
     m.compact();
@@ -300,34 +402,47 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     m.pos.iter_mut().for_each(|p| p.z -= floor);
     fit.shift_up(-floor);
     let near = |set: &HashSet<[i64; 3]>| -> Vec<bool> { m.pos.iter().map(|p| set.contains(&key(*p + DVec3::Z * floor))).collect() };
-    let (locked, stacked) = (near(&locked_pos), near(&stacked_pos));
+    let (locked, stacked, hair) = (near(&locked_pos), near(&stacked_pos), near(&hair_pos));
 
     // Fit the budget, counting the back faces that will be added.
-    let backs = |tris: &[[u32; 3]]| -> Vec<bool> {
+    let max = opt.max_verts.clamp(1000, TOWER_MAX_VERTS);
+    let backs = |m: &Mesh, tris: &[[u32; 3]]| -> Vec<bool> {
         if !opt.backfaces {
             return vec![false; tris.len()];
         }
         let d: Vec<bool> = tris.iter().map(|t| double[t[0] as usize]).collect();
-        visible_backs(&m, tris, &d, &materials)
+        visible_backs(m, tris, &d, &materials)
     };
     let count = |tris: &[[u32; 3]], b: &[bool]| {
         let back: Vec<[u32; 3]> = tris.iter().zip(b).filter(|x| *x.1).map(|x| *x.0).collect();
-        m.used(tris) + m.used(&back)
+        used(tris) + used(&back)
     };
-    let max = opt.max_verts.clamp(1000, TOWER_MAX_VERTS);
+    let mut back = backs(&m, &m.tris);
+    let mut n = count(&m.tris, &back);
+    // First, doubles: that leaves the shape exactly as it is.
+    let mut doubles = 0;
+    if n > max {
+        m.merge_doubles(&hair, head.map_or(DVec3::ZERO, |h| fit.bones[h].pos + DVec3::Z * 8.0));
+        back = backs(&m, &m.tris);
+        doubles = n - count(&m.tris, &back);
+        n -= doubles;
+    }
+    // Then hair, where a missing vertex is hardest to notice, and only then everything else.
     let mut tris = m.tris.clone();
-    let mut back = backs(&tris);
-    let mut simplified = false;
+    let simplified = n > max;
+    let is_hair = |tris: &[[u32; 3]]| tris.iter().flatten().filter(|&&i| hair[i as usize]).collect::<HashSet<_>>().len();
+    let not_hair: Vec<bool> = hair.iter().map(|h| !h).collect();
     for _ in 0..8 {
-        let n = count(&tris, &back);
         if n <= max {
             break;
         }
-        simplified = true;
         // Shrink fronts in proportion; the visible backs shrink along with them.
-        let target = (m.used(&tris) as f64 * (max as f64 / n as f64) * 0.995) as usize;
-        tris = simplify(&m, &locked, &stacked, target);
-        back = backs(&tris);
+        let target = (used(&tris) as f64 * (max as f64 / n as f64) * 0.995) as usize;
+        let least = used(&m.tris) - (is_hair(&m.tris) as f64 * (1.0 - HAIR_FLOOR)) as usize;
+        let thinned = reduce(&m, &m.tris, &not_hair, target.max(least)).unwrap_or_else(|| m.tris.clone());
+        tris = if used(&thinned) <= target { thinned } else { simplify(&m, &thinned, &locked, &stacked, target) };
+        back = backs(&m, &tris);
+        n = count(&tris, &back);
     }
     if count(&tris, &back) > max {
         back.fill(false);
@@ -345,6 +460,7 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
                 m.uv.push(m.uv[i]);
                 m.weights.push(m.weights[i].clone());
                 m.mat.push(m.mat[i]);
+                m.src.push(m.src[i]);
                 m.pos.len() as u32 - 1
             })
         });
@@ -383,6 +499,8 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         source_tris,
         simplified,
         hidden_tris,
+        doubles,
+        mouth_removed,
         spring_bones: v.spring_nodes.len(),
         springs_kept,
         height_cm: hi.z - lo.z,
