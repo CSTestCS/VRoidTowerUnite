@@ -1,5 +1,6 @@
 pub mod convert;
 pub mod dae;
+pub mod layers;
 pub mod render;
 pub mod rig;
 #[rustfmt::skip]

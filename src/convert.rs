@@ -1,4 +1,5 @@
 //! The whole pipeline: VRM bytes in, Tower-ready model out.
+use crate::layers::{self, Surface};
 use crate::render::{self, Scene, View};
 use crate::rig::{self, Bone};
 use crate::texture::{self, OutMaterial, UvMesh};
@@ -17,6 +18,8 @@ pub struct Options {
     pub max_verts: usize,
     pub max_texture: u32,
     pub backfaces: bool,
+    /// Remove surface that is always covered by another layer, so it can't clip through.
+    pub remove_hidden: bool,
     pub normal_maps: bool,
     pub flip_green: bool,
     pub forearm_twist: bool,
@@ -29,6 +32,7 @@ impl Default for Options {
             max_verts: 28_500,
             max_texture: 1024,
             backfaces: true,
+            remove_hidden: true,
             normal_maps: true,
             flip_green: true,
             forearm_twist: false,
@@ -60,6 +64,8 @@ pub struct Model {
     pub source_verts: usize,
     pub source_tris: usize,
     pub simplified: bool,
+    /// Triangles removed because another layer always covers them.
+    pub hidden_tris: usize,
     pub spring_bones: usize,
     pub springs_kept: usize,
     pub length_error: f64,
@@ -105,8 +111,9 @@ impl Mesh {
 }
 
 /// Collapses edges until the vertex budget is met. Surviving vertices are untouched
-/// originals, so their weights and UVs stay exact. `locked` vertices never move.
-fn simplify(m: &Mesh, locked: &[bool], target_verts: usize) -> Vec<[u32; 3]> {
+/// originals, so their weights and UVs stay exact. `locked` vertices never move, and
+/// `stacked` ones (close to another layer) only when the rest can't absorb the reduction.
+fn simplify(m: &Mesh, locked: &[bool], stacked: &[bool], target_verts: usize) -> Vec<[u32; 3]> {
     let pos: Vec<f32> = m.pos.iter().flat_map(|p| p.as_vec3().to_array()).collect();
     let attr: Vec<f32> = m
         .normal
@@ -150,7 +157,11 @@ fn simplify(m: &Mesh, locked: &[bool], target_verts: usize) -> Vec<[u32; 3]> {
         }
         best
     };
-    search(locked)
+    let spare = |t: &[[u32; 3]]| t.iter().flatten().filter(|&&i| !stacked[i as usize]).collect::<HashSet<_>>().len();
+    let strict: Vec<bool> = locked.iter().zip(stacked).map(|(a, b)| *a || *b).collect();
+    search(&strict)
+        .filter(|t| spare(t) * 2 >= spare(&m.tris))
+        .or_else(|| search(locked))
         .or_else(|| search(&vec![false; locked.len()]))
         .unwrap_or_else(|| {
             // Topology wouldn't give in (thousands of tiny pieces): cluster vertices instead.
@@ -258,6 +269,18 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     if m.tris.is_empty() {
         bail!("nothing in this avatar is visible (all textures are transparent)");
     }
+    // Hair is one big stack of strands that all move with the head: nothing to gain there.
+    let head = fit.index("head");
+    let keep: Vec<bool> = m.pos.iter().zip(&m.weights).map(|(p, w)| locked_pos.contains(&key(*p)) || w.iter().any(|x| Some(x.0) == head && x.1 > 0.5)).collect();
+    let found = layers::find(v, &Surface { pos: &m.pos, normal: &m.normal, uv: &m.uv, weights: &m.weights, mat: &src_mat, tris: &m.tris, keep: &keep });
+    let mut hidden_tris = 0;
+    if opt.remove_hidden {
+        hidden_tris = found.hidden.iter().filter(|x| **x).count();
+        let mut hidden = found.hidden.iter();
+        m.tris.retain(|_| !hidden.next().unwrap());
+        m.pos.iter_mut().zip(&found.tuck).for_each(|(p, t)| *p += *t);
+    }
+    let stacked_pos: HashSet<[i64; 3]> = m.pos.iter().zip(&found.stacked).filter(|x| *x.1).map(|x| key(*x.0)).collect();
     let (materials, mat) = texture::build(
         v,
         UvMesh { uv: &mut m.uv, vert_mat: &src_mat, tris: &m.tris },
@@ -276,7 +299,8 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     let floor = render::bounds(&m.pos).0.z;
     m.pos.iter_mut().for_each(|p| p.z -= floor);
     fit.shift_up(-floor);
-    let locked: Vec<bool> = m.pos.iter().map(|p| locked_pos.contains(&key(*p + DVec3::Z * floor))).collect();
+    let near = |set: &HashSet<[i64; 3]>| -> Vec<bool> { m.pos.iter().map(|p| set.contains(&key(*p + DVec3::Z * floor))).collect() };
+    let (locked, stacked) = (near(&locked_pos), near(&stacked_pos));
 
     // Fit the budget, counting the back faces that will be added.
     let backs = |tris: &[[u32; 3]]| -> Vec<bool> {
@@ -302,7 +326,7 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         simplified = true;
         // Shrink fronts in proportion; the visible backs shrink along with them.
         let target = (m.used(&tris) as f64 * (max as f64 / n as f64) * 0.995) as usize;
-        tris = simplify(&m, &locked, target);
+        tris = simplify(&m, &locked, &stacked, target);
         back = backs(&tris);
     }
     if count(&tris, &back) > max {
@@ -358,6 +382,7 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         source_verts,
         source_tris,
         simplified,
+        hidden_tris,
         spring_bones: v.spring_nodes.len(),
         springs_kept,
         height_cm: hi.z - lo.z,

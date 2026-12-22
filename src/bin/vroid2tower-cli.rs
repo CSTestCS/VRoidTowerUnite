@@ -6,6 +6,7 @@ const USAGE: &str = "usage: vroid2tower-cli <avatar.vrm> [output folder] [option
   --max-verts N        vertex budget (default 28500, Tower's limit is 30000)
   --texture-size N     largest texture (default 1024)
   --no-backfaces       don't add back faces for two-sided cloth/hair
+  --keep-hidden        keep skin that is covered by clothes exactly as it is (may clip through)
   --no-normal-maps     don't export normal maps
   --opengl-normals     keep the green channel of normal maps as it is
   --forearm-twist      split forearm weights over Tower's twist bones
@@ -33,6 +34,7 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(o.max_texture.is_power_of_two() && (64..=8192).contains(&o.max_texture), "--texture-size must be a power of two from 64 to 8192");
             }
             "--no-backfaces" => o.backfaces = false,
+            "--keep-hidden" => o.remove_hidden = false,
             "--no-normal-maps" => o.normal_maps = false,
             "--opengl-normals" => o.flip_green = false,
             "--forearm-twist" => o.forearm_twist = true,
@@ -68,7 +70,7 @@ fn run() -> anyhow::Result<()> {
         sheet.save(p)?;
     }
     println!("{}", dae::instructions(&m, &name));
-    println!("source: {} vertices, {} triangles; simplified: {}; bone length error: {:.5}%", m.source_verts, m.source_tris, m.simplified, m.length_error * 100.0);
+    println!("source: {} vertices, {} triangles; {} covered triangles removed; simplified: {}; bone length error: {:.5}%", m.source_verts, m.source_tris, m.hidden_tris, m.simplified, m.length_error * 100.0);
     println!("wrote {}", path.display());
     Ok(())
 }

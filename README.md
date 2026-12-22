@@ -21,7 +21,8 @@ Step 4 can't be automated: the importer that makes Tower's own `.model` files on
 | --- | --- |
 | The official v3 skeleton, with its bone names and angles | Fits that skeleton to your avatar. Every bone length comes from the avatar, so proportions don't change. Arms, legs and fingers are rotated slightly into Tower's T-pose. |
 | Weights on those bones only | Humanoid weights are carried over as they are. Hair, skirt and accessory weights go to the body bone they hang from. |
-| At most 30,000 vertices | Removes fully transparent triangles, then simplifies only if still needed. The face is protected, and remaining vertices keep their exact weights. |
+| No clipping between clothes and skin | VRoid stacks layers less than a millimetre apart. Skin that is always covered is removed, and covered skin near hems and openings is tucked in up to a few millimetres. Turn off with "Remove surface hidden under clothes". |
+| At most 30,000 vertices | Removes fully transparent triangles, then simplifies only if still needed. The face is protected, stacked clothes are left alone while hair can absorb the reduction, and remaining vertices keep their exact weights. |
 | At most 10 materials | Merges the smallest ones into a texture atlas. |
 | One-sided surfaces | Adds inner faces to cloth and hair where they can be seen. |
 | `<Material>_Diffuse.png` / `_Normal.png`, square, power of two | Bakes colour tints and writes the files next to the `.dae`. |

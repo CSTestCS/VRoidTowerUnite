@@ -283,6 +283,7 @@ impl App {
                 }
             }).response.on_hover_text("Largest texture. Tower's limit is 40 MB for the whole model.");
             ui.checkbox(&mut o.backfaces, "Add inner sides to cloth and hair").on_hover_text("Tower draws surfaces from one side only. Without this you can see through skirts and hair from behind.");
+            ui.checkbox(&mut o.remove_hidden, "Remove surface hidden under clothes").on_hover_text("VRoid stacks skin and clothes less than a millimetre apart, so covered skin can poke through when the avatar moves. Skin near openings and hems is kept, tucked in slightly.");
             ui.checkbox(&mut o.normal_maps, "Export normal maps");
             ui.add_enabled(o.normal_maps, egui::Checkbox::new(&mut o.flip_green, "Unreal-style normal maps")).on_hover_text("Turn off if bumps look inverted in Tower.");
             ui.checkbox(&mut o.forearm_twist, "Use forearm twist bones").on_hover_text("Reduces pinching at the wrist, but changes the original forearm weights.");

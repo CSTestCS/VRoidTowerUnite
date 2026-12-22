@@ -324,3 +324,64 @@ fn broken_files_give_errors_not_crashes() {
         let _ = convert(&f, &o);
     }
 }
+
+/// Two flat 40 x 40 cm sheets facing -Y: skin, and cloth in front of its left 28 cm.
+/// `gap` gives the distance between them; returns what `layers::find` makes of it.
+fn skin_under_cloth(gap: impl Fn(f64, f64) -> f64, cloth_bone: usize) -> (Vec<DVec3>, Vec<[u32; 3]>, usize, vroid2tower::layers::Layers) {
+    let vrm = vroid2tower::vrm::load(&avatar(&Spec::default())).unwrap();
+    let (mut pos, mut mat, mut weights, mut tris) = (vec![], vec![], vec![], vec![]);
+    let mut skin_tris = 0;
+    for (layer, columns) in [(0, 40), (1, 28)] {
+        let base = pos.len() as u32;
+        for z in 0..=40 {
+            for x in 0..=columns {
+                let (x, z) = (x as f64, z as f64);
+                pos.push(DVec3::new(x, if layer == 0 { 0.0 } else { -gap(x, z) }, z));
+                mat.push(layer * 1000); // 0 is opaque, and so is one that does not exist
+                weights.push(vec![(if layer == 0 { 1 } else { cloth_bone }, 1.0)]);
+            }
+        }
+        let w = columns as u32 + 1;
+        for z in 0..40 {
+            for x in 0..columns as u32 {
+                let a = base + z * w + x;
+                tris.extend([[a, a + 1, a + w + 1], [a, a + w + 1, a + w]]);
+            }
+        }
+        if layer == 0 {
+            skin_tris = tris.len();
+        }
+    }
+    let n = pos.len();
+    let s = vroid2tower::layers::Surface { pos: &pos, normal: &vec![-DVec3::Y; n], uv: &vec![[0.2, 0.2]; n], weights: &weights, mat: &mat, tris: &tris, keep: &vec![false; n] };
+    let l = vroid2tower::layers::find(&vrm, &s);
+    (pos, tris, skin_tris, l)
+}
+
+#[test]
+fn covered_skin_is_removed_but_not_at_hems() {
+    // 0.7 mm apart, and skin already poking out 0.5 mm in one spot, like in real VRoid avatars.
+    let gap = |x: f64, z: f64| if (x - 12.0).abs() < 2.0 && (z - 20.0).abs() < 2.0 { -0.05 } else { 0.07 };
+    let (pos, tris, skin, l) = skin_under_cloth(gap, 1);
+    assert!(l.hidden[skin..].iter().all(|h| !h), "cloth stays");
+    let right = |t: &[u32; 3]| t.iter().map(|&i| pos[i as usize].x).fold(0.0, f64::max);
+    for (t, h) in tris[..skin].iter().zip(&l.hidden) {
+        let (x, z) = (right(t), pos[t[0] as usize].z);
+        assert!(!h || x <= 27.0, "skin at the hem has to stay, x={x}");
+        assert!(*h || !(6.0..=25.0).contains(&x) || !(6.0..33.0).contains(&z), "covered skin left at {x}, {z}");
+    }
+    for t in &tris[..skin] {
+        for &i in t.iter().filter(|&&i| pos[i as usize].x > 28.5) {
+            assert_eq!(l.tuck[i as usize], DVec3::ZERO, "visible skin must not move");
+            assert!(!l.stacked[i as usize]);
+        }
+    }
+    assert!((0..pos.len()).any(|i| l.tuck[i].y > 0.3), "covered skin that stays is tucked in");
+}
+
+#[test]
+fn skin_stays_under_cloth_that_moves_separately() {
+    let (_, _, _, l) = skin_under_cloth(|_, _| 0.07, 2);
+    assert!(l.hidden.iter().all(|h| !h));
+    assert!(l.tuck.iter().all(|t| *t == DVec3::ZERO));
+}
