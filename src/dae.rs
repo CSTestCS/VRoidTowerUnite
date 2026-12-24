@@ -1,7 +1,8 @@
 //! Writes the output folder: COLLADA model laid out the way Blender's exporter does it
 //! (which is what Tower's importer is built around), textures, and import instructions.
 use crate::convert::Model;
-use anyhow::{Context, Result};
+use crate::convert::TOWER_MAX_VERTS;
+use anyhow::{Context, Result, ensure};
 use glam::{DMat3, DVec3};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -175,7 +176,8 @@ pub fn instructions(m: &Model, name: &str) -> String {
     }
     let _ = write!(
         o,
-        "\nMODEL\n  Vertices {} / 30000, triangles {}, materials {} / 10, height {:.0} cm\n",
+        "\nMODEL\n  Vertices {} / 30000 (about, as Tower counts them; {} in the file), triangles {}, materials {} / 10, height {:.0} cm\n",
+        m.tower_verts,
         m.mesh.pos.len(),
         m.mesh.tris.len(),
         m.materials.len(),
@@ -195,6 +197,7 @@ pub fn instructions(m: &Model, name: &str) -> String {
 
 /// Writes everything into `parent/<name>/` and returns the path of the .dae.
 pub fn export(m: &Model, parent: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(m.tower_verts <= TOWER_MAX_VERTS, "{}", m.over_limit());
     let name = safe_name(name);
     let dir = parent.join(&name);
     std::fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;

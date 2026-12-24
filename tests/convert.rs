@@ -1,7 +1,7 @@
 //! End-to-end tests on a synthetic avatar, so no third-party model has to live in the repo.
 use glam::DVec3;
 use serde_json::{Value, json};
-use vroid2tower::convert::{Mesh, Model, Options, POSES, convert};
+use vroid2tower::convert::{Mesh, Model, Options, POSES, convert, tower_count};
 use vroid2tower::texture::Place;
 use vroid2tower::{dae, rig_data::BONES};
 
@@ -195,7 +195,7 @@ fn bone<'a>(m: &'a Model, n: &str) -> &'a vroid2tower::rig::Bone {
 
 /// Everything Tower's documentation asks for.
 fn check(m: &Model) {
-    assert!(m.mesh.pos.len() <= 30_000, "{} vertices", m.mesh.pos.len());
+    assert!(m.mesh.pos.len() <= m.tower_verts && m.tower_verts <= 30_000, "{} vertices", m.tower_verts);
     assert!(m.materials.len() <= 10);
     assert_eq!(m.bones.iter().filter(|b| b.parent.is_none()).count(), 1);
     assert_eq!(m.bones[0].name, "root");
@@ -265,7 +265,7 @@ fn too_many_materials_are_atlased() {
 
 #[test]
 fn transparent_triangles_are_dropped() {
-    let m = convert(&avatar(&Spec { grid: 40, ..Default::default() }), &Options { backfaces: false, ..Default::default() }).unwrap();
+    let m = convert(&avatar(&Spec { grid: 40, ..Default::default() }), &Options { backfaces: false, smooth: false, ..Default::default() }).unwrap();
     // Everything right of x=40/64 of the sheet is invisible.
     let kept = m.mesh.tris.len() as f64 / m.source_tris as f64;
     assert!((0.6..0.8).contains(&kept), "{kept}");
@@ -472,7 +472,7 @@ fn only_true_doubles_are_merged() {
 fn face_is_neutral_and_closed_mouths_are_emptied() {
     for v1 in [true, false] {
         let middle = |mouth| {
-            let m = convert(&avatar(&Spec { v1, mouth, ..Default::default() }), &Options::default()).unwrap();
+            let m = convert(&avatar(&Spec { v1, mouth, ..Default::default() }), &Options { smooth: false, ..Default::default() }).unwrap();
             let sheet: Vec<f64> = (0..m.mesh.pos.len()).filter(|&i| m.mesh.src[i] == 1).map(|i| m.mesh.pos[i].x).collect();
             (sheet.iter().sum::<f64>() / sheet.len() as f64, m)
         };
@@ -484,4 +484,101 @@ fn face_is_neutral_and_closed_mouths_are_emptied() {
         assert!(!m.mouth_removed && m.mesh.src.contains(&0), "an open mouth would leave a hole");
         assert!(m.notes.iter().any(|n| n.contains("mouth")));
     }
+}
+
+#[test]
+fn removed_materials_are_gone_and_count_for_nothing() {
+    let all = arranged(&[]).unwrap();
+    let m = arranged(&[(3, Place::Remove), (4, Place::Remove)]).unwrap();
+    check(&m);
+    assert!(all.mesh.src.contains(&3) && !m.mesh.src.contains(&3) && !m.mesh.src.contains(&4));
+    assert!(m.materials.iter().all(|t| !t.source_ids.contains(&3)));
+    assert!(m.mesh.src.contains(&5) && m.source_verts == all.source_verts);
+    // Nine of the ten are taken and one part is removed: the rest still fits.
+    let mut a: Vec<_> = (1..=9).map(|i| (i, Place::Own)).collect();
+    a.push((10, Place::Remove));
+    assert_eq!(arranged(&a).unwrap().materials.len(), 10);
+    let e = arranged(&(0..25).map(|i| (i, Place::Remove)).collect::<Vec<_>>()).err().unwrap();
+    assert!(e.to_string().contains("every part"), "{e}");
+}
+
+#[test]
+fn models_over_the_limit_are_reported_instead_of_exported() {
+    let o = Options { reduce: false, ..Default::default() };
+    let m = convert(&avatar(&Spec { grid: 230, ..Default::default() }), &o).unwrap();
+    assert!(m.tower_verts > 30_000 && !m.simplified && m.doubles == 0);
+    let dir = std::env::temp_dir().join(format!("v2t-over-{}", std::process::id()));
+    let e = dae::export(&m, &dir, "x").unwrap_err().to_string();
+    assert!(e.contains(&m.tower_verts.to_string()), "{e}");
+    assert!(!dir.exists(), "nothing is written");
+}
+
+#[test]
+fn vertices_are_counted_like_unreal_does() {
+    // Two triangles that share an edge, with matching and with mirrored texture directions.
+    let quad = |uv: [f32; 2]| Mesh { uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], uv], ..Default::default() };
+    let edge = [[0, 1, 2], [2, 1, 3]];
+    assert_eq!(tower_count(&quad([1.0, 1.0]), &edge), 4);
+    assert_eq!(tower_count(&quad([0.1, 0.1]), &edge), 6);
+    // Only touching in one vertex: that one is split.
+    let m = Mesh { uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 0.0], [0.0, 2.0]], ..Default::default() };
+    assert_eq!(tower_count(&m, &[[0, 1, 2], [0, 3, 4]]), 6);
+}
+
+/// A tube of `n` sides along X, with a texture seam.
+fn tube(n: usize) -> Mesh {
+    let mut m = Mesh::default();
+    for x in 0..5 {
+        for i in 0..=n {
+            let a = (i % n) as f64 / n as f64 * std::f64::consts::TAU;
+            let d = DVec3::new(0.0, a.cos(), a.sin());
+            m.pos.push(d * 2.0 + DVec3::X * x as f64 * 1.5);
+            m.normal.push(d);
+            m.uv.push([x as f32, i as f32]);
+            m.weights.push(vec![(x, 1.0)]);
+            m.mat.push(0);
+            m.src.push(0);
+        }
+    }
+    let w = n as u32 + 1;
+    for x in 0..4 {
+        for i in 0..n as u32 {
+            let a = x * w + i;
+            m.tris.extend([[a, a + 1, a + w], [a + 1, a + w + 1, a + w]]);
+        }
+    }
+    m
+}
+
+#[test]
+fn smoothing_rounds_off_without_gaps_or_moving_anything() {
+    let run = |room: usize, frozen: bool| {
+        let mut m = tube(8);
+        let before = m.pos.clone();
+        let mut tris = m.tris.clone();
+        let (mut back, mut still) = (vec![false; tris.len()], vec![frozen; before.len()]);
+        let added = vroid2tower::smooth::refine(&mut m, &mut tris, &mut back, &mut still, |_, _| 1.0, room);
+        assert_eq!(m.pos[..before.len()], before, "original points stay");
+        assert_eq!(m.pos.len(), before.len() + added);
+        assert!(added <= room && back.len() == tris.len());
+        (m, tris, added)
+    };
+    // The middle of each side is 7.6% too low; on the curve it is almost right.
+    let worst = |m: &Mesh, tris: &[[u32; 3]]| {
+        tris.iter().flat_map(|t| [(0, 1), (1, 2), (2, 0)].map(|(a, b)| (m.pos[t[a] as usize] + m.pos[t[b] as usize]) / 2.0)).map(|p| (1.0 - (p.y * p.y + p.z * p.z).sqrt() / 2.0).abs()).fold(0.0, f64::max)
+    };
+    assert!(worst(&tube(8), &tube(8).tris) > 0.07);
+    for room in [10_000, 60, 7, 0] {
+        let (m, tris, added) = run(room, false);
+        if room == 10_000 {
+            assert!(added > 100 && worst(&m, &tris) < 0.03, "{added} {}", worst(&m, &tris));
+        }
+        // Watertight: apart from the two open ends, each edge has a neighbour in the same place.
+        let k = |i: u32| (m.pos[i as usize] * 1e4).to_array().map(|c| c.round() as i64);
+        let edges: std::collections::HashSet<_> = tris.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| (k(a), k(b))).collect();
+        let end = |p: [i64; 3]| p[0] == 0 || p[0] == 60_000;
+        assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a)) || (end(a) && end(b))), "gap with room {room}");
+        assert!(m.weights.iter().all(|w| (w.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-9));
+    }
+    assert_eq!(run(10_000, true).2, 0, "nothing is pushed into a layer above");
 }

@@ -24,6 +24,8 @@ pub enum Place {
     Own,
     /// Together with everything else in this group (0 = A) and nothing more.
     Group(u8),
+    /// Not on the finished avatar at all.
+    Remove,
 }
 pub type Arrangement = BTreeMap<usize, Place>;
 
@@ -57,7 +59,8 @@ pub fn parts(vrm: &Vrm, used: &BTreeSet<usize>) -> Vec<Part> {
 
 /// Tower materials an arrangement needs at the very least.
 pub fn slots(vrm: &Vrm, used: &BTreeSet<usize>, a: &Arrangement) -> usize {
-    let parts = parts(vrm, used);
+    let mut parts = parts(vrm, used);
+    parts.retain(|p| a.get(&p.ids[0]) != Some(&Place::Remove));
     let own = parts.iter().filter(|p| a.get(&p.ids[0]) == Some(&Place::Own)).count();
     let groups: BTreeSet<_> = parts.iter().filter_map(|p| a.get(&p.ids[0]).filter(|x| **x != Place::Own)).collect();
     own + groups.len() + parts.iter().any(|p| !a.contains_key(&p.ids[0])) as usize
@@ -277,7 +280,8 @@ pub fn build(
         match u.place {
             Some(Place::Own) => groups.push(vec![i]),
             Some(Place::Group(g)) => chosen.entry(g).or_default().push(i),
-            None => {}
+            // Removed parts have no triangles, so they never get here.
+            Some(Place::Remove) | None => {}
         }
     }
     let group_of: Vec<u8> = chosen.keys().copied().collect();

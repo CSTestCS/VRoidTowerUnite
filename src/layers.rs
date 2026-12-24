@@ -49,6 +49,8 @@ pub struct Layers {
     pub tuck: Vec<DVec3>,
     /// Per vertex: lies directly under or over another layer.
     pub stacked: Vec<bool>,
+    /// Per vertex: still does once the hidden surface is gone.
+    pub touching: Vec<bool>,
 }
 
 struct Sample {
@@ -389,5 +391,13 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
             }
         }
     }
-    Layers { hidden, tuck, stacked }
+    let mut touching = vec![false; m.pos.len()];
+    for s in samples.iter().filter(|s| !hidden[s.tri]) {
+        for &(o, d) in &s.hits {
+            if d.abs() < 1.0 && !hidden[o] {
+                m.tris[s.tri].iter().chain(&m.tris[o]).for_each(|&i| touching[i as usize] = true);
+            }
+        }
+    }
+    Layers { hidden, tuck, stacked, touching }
 }

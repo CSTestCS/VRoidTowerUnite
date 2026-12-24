@@ -260,13 +260,13 @@ impl App {
         Some(self.ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR))
     }
 
-    /// Lets the user decide which parts share a Tower material.
+    /// Lets the user decide which parts to keep, and which of them share a Tower material.
     fn arrange(&mut self, ui: &mut egui::Ui) {
         let Some(v) = self.vrm.clone() else { return };
         let parts = self.parts.clone();
         let used = convert::used_materials(&v, &self.options);
-        ui.label(RichText::new(format!("Tower allows {TOWER_MAX_MATERIALS} materials, and effects like glow or shine apply to a whole one. Keep a part on its own, or group parts that should look alike. The rest is arranged automatically. Point at a row to see the part.")).weak());
-        if ui.add_enabled(!self.options.arrange.is_empty(), egui::Button::new("Reset to automatic")).clicked() {
+        ui.label(RichText::new(format!("Tower allows {TOWER_MAX_MATERIALS} materials, and effects like glow or shine apply to a whole one. Keep a part on its own, or group parts that should look alike. The rest is arranged automatically. Untick a part to remove it from the avatar. Point at a row to see the part.")).weak());
+        if ui.add_enabled(!self.options.arrange.is_empty(), egui::Button::new("Reset")).clicked() {
             self.options.arrange.clear();
         }
         let mut mark = None;
@@ -278,38 +278,61 @@ impl App {
                 None => format!("Auto ({})", if shared { "shared" } else { "alone" }),
                 Some(Place::Own) => "On its own".into(),
                 Some(Place::Group(g)) => texture::group_name(g),
+                Some(Place::Remove) => "Removed".into(),
             };
             let taken: std::collections::BTreeSet<u8> = self.options.arrange.values().filter_map(|c| if let Place::Group(g) = c { Some(*g) } else { None }).collect();
             let next = (0..TOWER_MAX_MATERIALS as u8).find(|g| !taken.contains(g));
             let mut choices = vec![None, Some(Place::Own)];
             choices.extend(taken.iter().copied().chain(next).map(|g| Some(Place::Group(g))));
+            // The arrangement with this part put somewhere else, if that is still within the limit.
+            let with = |c: Option<Place>| {
+                let mut a = self.options.arrange.clone();
+                for id in &p.ids {
+                    match c {
+                        Some(c) => a.insert(*id, c),
+                        None => a.remove(id),
+                    };
+                }
+                let fits = texture::slots(&v, &used, &a) <= TOWER_MAX_MATERIALS;
+                (a, fits)
+            };
+            let full = format!("All {TOWER_MAX_MATERIALS} materials are taken. Free one by grouping parts.");
+            let mut chosen = None;
             let row = ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                let removed = now == Some(Place::Remove);
+                let (a, fits) = with(if removed { None } else { Some(Place::Remove) });
+                let mut keep = !removed;
+                if ui.add_enabled(fits, egui::Checkbox::without_text(&mut keep)).on_hover_text(if removed { "Bring back" } else { "Remove from the avatar" }).on_disabled_hover_text(&full).clicked() {
+                    chosen = Some(a);
+                }
                 match self.thumbs.get(p.ids[0]).and_then(|t| t.as_ref()) {
                     Some(t) => ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(28.0, 28.0))),
                     None => ui.allocate_response(egui::vec2(28.0, 28.0), egui::Sense::hover()),
                 };
-                ui.allocate_ui_with_layout(egui::vec2(136.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_width(136.0);
-                    ui.add(egui::Label::new(texture::short_name(&p.name)).truncate()).on_hover_text(&p.name);
+                ui.allocate_ui_with_layout(egui::vec2(116.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(116.0);
+                    let name = RichText::new(texture::short_name(&p.name));
+                    ui.add(egui::Label::new(if removed { name.strikethrough().weak() } else { name }).truncate()).on_hover_text(&p.name);
                 });
-                egui::ComboBox::from_id_salt(("place", i)).width(110.0).selected_text(label(now)).show_ui(ui, |ui| {
+                if removed {
+                    ui.label(RichText::new(label(now)).weak());
+                    return;
+                }
+                egui::ComboBox::from_id_salt(("place", i)).width(104.0).selected_text(label(now)).show_ui(ui, |ui| {
                     for c in choices {
-                        let mut a = self.options.arrange.clone();
-                        for id in &p.ids {
-                            match c {
-                                Some(c) => a.insert(*id, c),
-                                None => a.remove(id),
-                            };
-                        }
-                        let fits = texture::slots(&v, &used, &a) <= TOWER_MAX_MATERIALS;
-                        let r = ui.add_enabled(fits, egui::Button::selectable(c == now, label(c))).on_disabled_hover_text(format!("All {TOWER_MAX_MATERIALS} materials are taken. Free one by grouping parts."));
+                        let (a, fits) = with(c);
+                        let r = ui.add_enabled(fits, egui::Button::selectable(c == now, label(c))).on_disabled_hover_text(&full);
                         if r.clicked() {
-                            self.options.arrange = a;
+                            chosen = Some(a);
                             ui.close();
                         }
                     }
                 });
             });
+            if let Some(a) = chosen {
+                self.options.arrange = a;
+            }
             if row.response.contains_pointer() {
                 mark = Some(i);
             }
@@ -333,10 +356,11 @@ impl App {
             egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
                 let mut row = |k: &str, v: String| {
                     ui.label(RichText::new(k).weak());
-                    ui.label(v);
+                    let over = k == "Vertices" && m.tower_verts > TOWER_MAX_VERTS;
+                    ui.label(if over { RichText::new(v).color(BAD) } else { RichText::new(v) });
                     ui.end_row();
                 };
-                row("Vertices", format!("{} of {TOWER_MAX_VERTS}{}", m.mesh.pos.len(), if m.simplified || m.doubles > 0 { format!(" (was {})", m.source_verts) } else { String::new() }));
+                row("Vertices", format!("{} of {TOWER_MAX_VERTS} (was {})", m.tower_verts, m.source_verts));
                 row("Materials", format!("{} of {TOWER_MAX_MATERIALS}", m.materials.len()));
                 row("Height", format!("{:.0} cm", m.height_cm));
                 row("Proportions", if m.length_error < 1e-4 { "unchanged".into() } else { format!("{:.2}% off", m.length_error * 100.0) });
@@ -361,13 +385,15 @@ impl App {
         }
         ui.collapsing("Options", |ui| {
             let o = &mut self.options;
-            ui.add(egui::Slider::new(&mut o.max_verts, 5000..=TOWER_MAX_VERTS).step_by(500.0).text("vertices"))
-                .on_hover_text("The avatar is only simplified if it has more than this. Tower's importer can split a few extra vertices, so leave some room below 30000.");
+            ui.checkbox(&mut o.reduce, "Reduce vertices if there are too many").on_hover_text("Merges doubles, then thins hair, then simplifies the rest. Turn off to keep every detail and make room by removing parts instead.");
+            ui.add_enabled(o.reduce, egui::Slider::new(&mut o.max_verts, 5000..=TOWER_MAX_VERTS).step_by(500.0).text("vertices"))
+                .on_hover_text("The avatar is only simplified if it has more than this. The number is an estimate of what Tower will count, so leave some room below 30000.");
             egui::ComboBox::from_id_salt("tex").selected_text(format!("{} px", o.max_texture)).show_ui(ui, |ui| {
                 for s in [512, 1024, 2048] {
                     ui.selectable_value(&mut o.max_texture, s, format!("{s} px{}", if s == 1024 { " (recommended)" } else { "" }));
                 }
             }).response.on_hover_text("Largest texture. Tower's limit is 40 MB for the whole model.");
+            ui.checkbox(&mut o.smooth, "Smooth hands, neck and shoulders").on_hover_text("VRoid models these with few, large triangles, which shows under Tower's lighting. Rounds them off using vertices that are left over.");
             ui.checkbox(&mut o.backfaces, "Add inner sides to cloth and hair").on_hover_text("Tower draws surfaces from one side only. Without this you can see through skirts and hair from behind.");
             ui.checkbox(&mut o.remove_hidden, "Remove surface hidden under clothes").on_hover_text("VRoid stacks skin and clothes less than a millimetre apart, so covered skin can poke through when the avatar moves. Skin near openings and hems is kept, tucked in slightly.");
             ui.checkbox(&mut o.remove_mouth, "Remove the inside of the mouth").on_hover_text("Tower avatars can't open their mouth, so it is never seen. It is kept if the avatar's neutral face has an open mouth.");
@@ -381,8 +407,13 @@ impl App {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
             });
+            if let Some(m) = self.ready.as_ref().map(|r| &r.model)
+                && m.tower_verts > TOWER_MAX_VERTS
+            {
+                ui.colored_label(BAD, format!("{} To export it, untick parts you don't need under Materials{}, or turn off \"Add inner sides\" under Options.", m.over_limit(), if self.options.reduce { "" } else { ", let the app reduce vertices" }));
+            }
             let b = egui::Button::new(RichText::new("Export for Tower Unite...").strong().color(Color32::WHITE)).fill(Color32::from_rgb(92, 72, 190)).min_size(egui::vec2(ui.available_width(), 36.0));
-            if ui.add_enabled(idle && self.ready.is_some() && !self.name.trim().is_empty(), b).clicked() {
+            if ui.add_enabled(idle && self.ready.as_ref().is_some_and(|r| r.model.tower_verts <= TOWER_MAX_VERTS) && !self.name.trim().is_empty(), b).clicked() {
                 self.export();
             }
         }

@@ -2,7 +2,8 @@
 use crate::layers::{self, Surface};
 use crate::render::{self, Scene, View};
 use crate::rig::{self, Bone};
-use crate::texture::{self, Arrangement, OutMaterial, UvMesh};
+use crate::smooth;
+use crate::texture::{self, Arrangement, OutMaterial, Place, UvMesh};
 use crate::vrm::{self, Alpha, Vrm};
 use anyhow::{Result, bail};
 use glam::{DMat3, DVec3};
@@ -14,15 +15,19 @@ pub const TOWER_MAX_MATERIALS: usize = 10;
 
 #[derive(Clone, PartialEq)]
 pub struct Options {
-    /// Kept below 30,000 because Tower's importer splits a few extra vertices itself.
+    /// As Tower counts them. Kept a little below 30,000 because that count is an estimate.
     pub max_verts: usize,
+    /// Bring the avatar within `max_verts`. Otherwise it stays as it is, however large.
+    pub reduce: bool,
+    /// Round off hands, neck and shoulders with vertices the budget has left.
+    pub smooth: bool,
     pub max_texture: u32,
     pub backfaces: bool,
     /// Remove surface that is always covered by another layer, so it can't clip through.
     pub remove_hidden: bool,
     /// Remove the inside of the mouth: Tower can't open it.
     pub remove_mouth: bool,
-    /// Which materials to keep apart or put together.
+    /// Which materials to remove, keep apart or put together.
     pub arrange: Arrangement,
     pub normal_maps: bool,
     pub flip_green: bool,
@@ -34,6 +39,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             max_verts: 28_500,
+            reduce: true,
+            smooth: true,
             max_texture: 1024,
             backfaces: true,
             remove_hidden: true,
@@ -47,7 +54,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Mesh {
     pub pos: Vec<DVec3>,
     pub normal: Vec<DVec3>,
@@ -70,8 +77,14 @@ pub struct Model {
     pub materials: Vec<OutMaterial>,
     pub notes: Vec<String>,
     pub source_verts: usize,
+    /// Vertices Tower will count: more than the file has, see `tower_count`.
+    pub tower_verts: usize,
+    /// Vertices added to round things off.
+    pub smoothed: usize,
     pub source_tris: usize,
     pub simplified: bool,
+    /// Only hair lost some vertices, to make room for smoother hands and shoulders.
+    pub thinned: bool,
     /// Triangles removed because another layer always covers them.
     pub hidden_tris: usize,
     /// Vertices saved by merging doubles.
@@ -159,9 +172,49 @@ impl Mesh {
 
 /// Hair is thinned to this share of its vertices before anything else is touched.
 const HAIR_FLOOR: f64 = 0.6;
+/// Share of the hair that may go to make room for rounder hands and shoulders.
+const HAIR_FOR_SMOOTH: f64 = 0.15;
+/// The most vertices to spend on those.
+const MOST_SMOOTHED: usize = 4000;
 
 fn used(tris: &[[u32; 3]]) -> usize {
     tris.iter().flatten().collect::<HashSet<_>>().len()
+}
+
+/// Vertices after Unreal has built the mesh. A vertex holds one set of texture directions, so it
+/// gets split where the triangles around it are mirrored on the texture or only meet in that
+/// point. This is an estimate: Tower doesn't document its importer.
+pub fn tower_count(m: &Mesh, tris: &[[u32; 3]]) -> usize {
+    let mirrored = |t: &[u32; 3]| {
+        let u = t.map(|i| m.uv[i as usize].map(|c| c as f64));
+        (u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[1][1] - u[0][1]) * (u[2][0] - u[0][0]) < 0.0
+    };
+    // Corners are joined when their triangles share an edge at that vertex.
+    let mut parent: Vec<u32> = (0..tris.len() as u32 * 3).collect();
+    fn root(p: &mut [u32], mut i: u32) -> u32 {
+        while p[i as usize] != i {
+            p[i as usize] = p[p[i as usize] as usize];
+            i = p[i as usize];
+        }
+        i
+    }
+    let mut spokes: HashMap<(u32, u32, bool), u32> = HashMap::with_capacity(tris.len() * 4);
+    let mut n = parent.len();
+    for (ti, t) in tris.iter().enumerate() {
+        let side = mirrored(t);
+        for k in 0..3 {
+            let corner = (ti * 3 + k) as u32;
+            for o in [1, 2] {
+                let first = *spokes.entry((t[k], t[(k + o) % 3], side)).or_insert(corner);
+                let (a, b) = (root(&mut parent, first), root(&mut parent, corner));
+                if a != b {
+                    parent[b as usize] = a;
+                    n -= 1;
+                }
+            }
+        }
+    }
+    n
 }
 
 /// VRoid's names; other exporters tend to stick to them or to plain English.
@@ -231,29 +284,48 @@ fn reduce(m: &Mesh, tris: &[[u32; 3]], locked: &[bool], target: usize) -> Option
     best
 }
 
-/// Reduces everything. `locked` vertices (the face) stay if at all possible, and `stacked` ones
-/// (close to another layer) while the rest can absorb the reduction.
-fn simplify(m: &Mesh, tris: &[[u32; 3]], locked: &[bool], stacked: &[bool], target: usize) -> Vec<[u32; 3]> {
-    let spare = |t: &[[u32; 3]]| t.iter().flatten().filter(|&&i| !stacked[i as usize]).collect::<HashSet<_>>().len();
-    let strict: Vec<bool> = locked.iter().zip(stacked).map(|(a, b)| *a || *b).collect();
+/// Reduces everything. `locked` vertices (the face) stay if at all possible, and `fine` ones
+/// (close to another layer, or where missing vertices show) while the rest can absorb the
+/// reduction. None if the mesh is in too many small pieces to get there.
+fn simplify(m: &Mesh, tris: &[[u32; 3]], locked: &[bool], fine: &[bool], target: usize) -> Option<Vec<[u32; 3]>> {
+    let spare = |t: &[[u32; 3]]| t.iter().flatten().filter(|&&i| !fine[i as usize]).collect::<HashSet<_>>().len();
+    let strict: Vec<bool> = locked.iter().zip(fine).map(|(a, b)| *a || *b).collect();
     reduce(m, tris, &strict, target)
         .filter(|t| spare(t) * 2 >= spare(tris))
         .or_else(|| reduce(m, tris, locked, target))
         .or_else(|| reduce(m, tris, &vec![false; locked.len()], target))
-        .unwrap_or_else(|| {
-            // Topology wouldn't give in (thousands of tiny pieces): cluster vertices instead.
-            let bytes: Vec<u8> = m.pos.iter().flat_map(|p| p.as_vec3().to_array()).flat_map(f32::to_le_bytes).collect();
-            let data = meshopt::VertexDataAdapter::new(&bytes, 12, 0).expect("12-byte stride");
-            let idx: Vec<u32> = tris.iter().flatten().copied().collect();
-            let mut n = tris.len();
-            loop {
-                n = n * 3 / 4;
-                let t: Vec<[u32; 3]> = meshopt::simplify_sloppy(&idx, &data, n * 3, 1.0, None).chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-                if used(&t) <= target || n < 64 {
-                    return t;
-                }
-            }
-        })
+}
+
+/// How much a vertex belongs to the areas that VRoid gives too few triangles for the light in
+/// Tower: hands, neck, collarbone and the top of the shoulders. 0 to 1.
+fn rough_areas(v: &Vrm, fit: &rig::Fit) -> impl Fn(&Mesh, usize) -> f64 + use<> {
+    let at = |n: &str| fit.index(n).map(|i| fit.bones[i].pos);
+    let hand: Vec<bool> = fit.bones.iter().map(|b| ["hand_", "thumb_", "index_", "middle_", "ring_", "pinky_"].iter().any(|p| b.name.starts_with(p))).collect();
+    let neck = fit.index("neck_01");
+    let shoulder: Vec<bool> = fit.bones.iter().map(|b| ["clavicle_", "upperarm_", "spine_03"].iter().any(|p| b.name.starts_with(p))).collect();
+    let (l, r) = (at("upperarm_l").unwrap(), at("upperarm_r").unwrap());
+    let arm = at("lowerarm_l").unwrap().distance(l);
+    let level = (l.z + r.z) / 2.0;
+    // Clothes have their own shape there; gloves follow the hand.
+    let named = v.materials.iter().any(|m| m.name.contains("SKIN"));
+    let skin: Vec<bool> = v.materials.iter().map(|m| !named || m.name.contains("SKIN")).collect();
+    let hair: Vec<bool> = v.materials.iter().map(|m| is_hair(&m.name)).collect();
+    let ramp = |x: f64| x.clamp(0.0, 1.0);
+    move |m, i| {
+        let (p, src) = (m.pos[i], m.src[i]);
+        if hair.get(src) == Some(&true) {
+            return 0.0;
+        }
+        let sum = |set: &[bool]| m.weights[i].iter().filter(|w| set[w.0]).map(|w| w.1).sum::<f64>();
+        let hands = ramp(sum(&hand) * 2.0);
+        if skin.get(src) == Some(&false) {
+            return hands;
+        }
+        let out = (p.x - l.x).max(r.x - p.x).max(0.0);
+        let near = ramp((p.z - level) / (arm * 0.2) + 1.6) * ramp(2.0 - out / (arm * 0.3));
+        let necks = m.weights[i].iter().filter(|w| Some(w.0) == neck).map(|w| w.1).sum::<f64>();
+        hands.max(ramp(necks * 2.0)).max(ramp(sum(&shoulder) * 2.0) * near)
+    }
 }
 
 /// Triangles of two-sided materials whose back can actually be seen from somewhere.
@@ -320,7 +392,15 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         let i = |n: &str| fit.index(&format!("{n}_{s}"));
         (i("lowerarm").unwrap(), i("lowerarm_twist_01"), i("lowerarm_twist_02"), i("hand").unwrap())
     });
+    let gone = |i: Option<usize>| i.is_some_and(|i| opt.arrange.get(&i) == Some(&Place::Remove));
+    let (mut source_verts, mut source_tris) = (0, 0);
     for p in &v.prims {
+        source_verts += p.indices.iter().collect::<HashSet<_>>().len();
+        source_tris += p.indices.len() / 3;
+        // Before anything else looks at the avatar, so what was underneath is there in full.
+        if gone(p.material) {
+            continue;
+        }
         let base = m.pos.len() as u32;
         for i in 0..p.pos.len() {
             let mut w = fit.fold(&p.influences[i]);
@@ -352,7 +432,9 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         }
         m.tris.extend(p.indices.chunks_exact(3).map(|t| [t[0] + base, t[1] + base, t[2] + base]));
     }
-    let (source_verts, source_tris) = (used(&m.tris), m.tris.len());
+    if m.tris.is_empty() && source_tris > 0 {
+        bail!("every part of the avatar has been removed; bring some back under Materials");
+    }
 
     m.tris = texture::cull_transparent(v, &UvMesh { uv: &mut m.uv, vert_mat: &src_mat, tris: &m.tris });
     if m.tris.is_empty() {
@@ -380,6 +462,8 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         m.pos.iter_mut().zip(&found.tuck).for_each(|(p, t)| *p += *t);
     }
     let stacked_pos: HashSet<[i64; 3]> = m.pos.iter().zip(&found.stacked).filter(|x| *x.1).map(|x| key(*x.0)).collect();
+    let touching = if opt.remove_hidden { &found.touching } else { &found.stacked };
+    let touching_pos: HashSet<[i64; 3]> = m.pos.iter().zip(touching).filter(|x| *x.1).map(|x| key(*x.0)).collect();
     let (materials, mat) = texture::build(
         v,
         UvMesh { uv: &mut m.uv, vert_mat: &src_mat, tris: &m.tris },
@@ -403,6 +487,10 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     fit.shift_up(-floor);
     let near = |set: &HashSet<[i64; 3]>| -> Vec<bool> { m.pos.iter().map(|p| set.contains(&key(*p + DVec3::Z * floor))).collect() };
     let (locked, stacked, hair) = (near(&locked_pos), near(&stacked_pos), near(&hair_pos));
+    let mut still = near(&touching_pos);
+    still.iter_mut().zip(&locked).for_each(|(s, l)| *s |= l);
+    let area = rough_areas(v, &fit);
+    let fine: Vec<bool> = (0..m.pos.len()).map(|i| stacked[i] || (!hair[i] && area(&m, i) > 0.5)).collect();
 
     // Fit the budget, counting the back faces that will be added.
     let max = opt.max_verts.clamp(1000, TOWER_MAX_VERTS);
@@ -413,40 +501,69 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         let d: Vec<bool> = tris.iter().map(|t| double[t[0] as usize]).collect();
         visible_backs(m, tris, &d, &materials)
     };
-    let count = |tris: &[[u32; 3]], b: &[bool]| {
+    let count = |m: &Mesh, tris: &[[u32; 3]], b: &[bool]| {
         let back: Vec<[u32; 3]> = tris.iter().zip(b).filter(|x| *x.1).map(|x| *x.0).collect();
-        used(tris) + used(&back)
+        tower_count(m, tris) + tower_count(m, &back)
     };
     let mut back = backs(&m, &m.tris);
-    let mut n = count(&m.tris, &back);
+    let mut n = count(&m, &m.tris, &back);
+    // What rounding things off would take, so that hair can make room for it.
+    let want = if opt.smooth {
+        let (mut m, mut tris, mut back, mut still) = (m.clone(), m.tris.clone(), back.clone(), still.clone());
+        smooth::refine(&mut m, &mut tris, &mut back, &mut still, &area, MOST_SMOOTHED)
+    } else {
+        0
+    };
     // First, doubles: that leaves the shape exactly as it is.
     let mut doubles = 0;
-    if n > max {
+    if opt.reduce && n + want > max {
+        let before = used(&m.tris);
         m.merge_doubles(&hair, head.map_or(DVec3::ZERO, |h| fit.bones[h].pos + DVec3::Z * 8.0));
+        doubles = before - used(&m.tris);
         back = backs(&m, &m.tris);
-        doubles = n - count(&m.tris, &back);
-        n -= doubles;
+        n = count(&m, &m.tris, &back);
     }
     // Then hair, where a missing vertex is hardest to notice, and only then everything else.
     let mut tris = m.tris.clone();
-    let simplified = n > max;
-    let is_hair = |tris: &[[u32; 3]]| tris.iter().flatten().filter(|&&i| hair[i as usize]).collect::<HashSet<_>>().len();
+    let simplified = opt.reduce && n > max;
+    let hairs = m.tris.iter().flatten().filter(|&&i| hair[i as usize]).collect::<HashSet<_>>().len() as f64;
     let not_hair: Vec<bool> = hair.iter().map(|h| !h).collect();
+    let mut thinned = false;
+    if opt.reduce && !simplified && n + want > max {
+        let target = (used(&tris) + max).saturating_sub(n + want).max(used(&tris) - (hairs * HAIR_FOR_SMOOTH) as usize);
+        if let Some(t) = reduce(&m, &m.tris, &not_hair, target) {
+            thinned = used(&t) < used(&tris);
+            tris = t;
+            back = backs(&m, &tris);
+            n = count(&m, &tris, &back);
+        }
+    }
     for _ in 0..8 {
-        if n <= max {
+        if n <= max || !opt.reduce {
             break;
         }
         // Shrink fronts in proportion; the visible backs shrink along with them.
         let target = (used(&tris) as f64 * (max as f64 / n as f64) * 0.995) as usize;
-        let least = used(&m.tris) - (is_hair(&m.tris) as f64 * (1.0 - HAIR_FLOOR)) as usize;
-        let thinned = reduce(&m, &m.tris, &not_hair, target.max(least)).unwrap_or_else(|| m.tris.clone());
-        tris = if used(&thinned) <= target { thinned } else { simplify(&m, &thinned, &locked, &stacked, target) };
+        let least = used(&m.tris) - (hairs * (1.0 - HAIR_FLOOR)) as usize;
+        let t = reduce(&m, &m.tris, &not_hair, target.max(least)).unwrap_or_else(|| m.tris.clone());
+        let Some(t) = (if used(&t) <= target { Some(t) } else { simplify(&m, &t, &locked, &fine, target) }) else {
+            notes.push("This avatar can't be simplified any further. Remove parts of it, or turn off the inner sides of cloth and hair.".into());
+            break;
+        };
+        tris = t;
         back = backs(&m, &tris);
-        n = count(&tris, &back);
+        n = count(&m, &tris, &back);
     }
-    if count(&tris, &back) > max {
+    if opt.reduce && n > max && back.contains(&true) {
         back.fill(false);
+        n = count(&m, &tris, &back);
         notes.push("Back faces were left out: there was no room for them in the vertex budget.".into());
+    }
+    let mut smoothed = 0;
+    if opt.smooth {
+        // The count can end up a little higher than the number of new vertices.
+        let room = if opt.reduce { max.saturating_sub(n) } else { TOWER_MAX_VERTS.saturating_sub(n) } * 9 / 10;
+        smoothed = smooth::refine(&mut m, &mut tris, &mut back, &mut still, &area, room.min(MOST_SMOOTHED));
     }
     // Flipped copies, nudged inwards a hair so front and back never flicker.
     let mut flipped: HashMap<u32, u32> = HashMap::new();
@@ -470,9 +587,7 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     tris.extend(extra);
     m.tris = tris;
     m.compact();
-    if m.pos.len() > TOWER_MAX_VERTS {
-        bail!("could not get this avatar below Tower's {TOWER_MAX_VERTS} vertex limit ({} left)", m.pos.len());
-    }
+    let tower_verts = tower_count(&m, &m.tris);
 
     let see_through: Vec<&str> = v
         .materials
@@ -497,6 +612,9 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         notes,
         source_verts,
         source_tris,
+        tower_verts,
+        smoothed,
+        thinned,
         simplified,
         hidden_tris,
         doubles,
@@ -519,6 +637,11 @@ pub const POSES: [(Pose, &str); 5] =
     [(Pose::TPose, "T-pose"), (Pose::Relaxed, "Relaxed"), (Pose::Walk, "Walk"), (Pose::Sit, "Sit"), (Pose::Wave, "Wave")];
 
 impl Model {
+    /// What to tell the user when Tower would refuse this model.
+    pub fn over_limit(&self) -> String {
+        format!("This avatar would have about {} vertices in Tower, {} over the limit of {TOWER_MAX_VERTS}.", self.tower_verts, self.tower_verts.saturating_sub(TOWER_MAX_VERTS))
+    }
+
     /// Skins the finished model with a simple test pose: what you see is the exported rig at work.
     pub fn posed(&self, pose: Pose, time: f64) -> (Vec<DVec3>, Vec<DVec3>) {
         let mut rot = vec![DMat3::IDENTITY; self.bones.len()];

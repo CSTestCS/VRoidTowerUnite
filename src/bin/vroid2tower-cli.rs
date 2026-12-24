@@ -5,6 +5,9 @@ use vroid2tower::{convert::{self, Options, POSES}, dae, render, vrm};
 const USAGE: &str = "usage: vroid2tower-cli <avatar.vrm> [output folder] [options]
   --name NAME          name of the exported model
   --max-verts N        vertex budget (default 28500, Tower's limit is 30000)
+  --no-reduce          never simplify; stops with the vertex count if that is over the limit
+  --no-smooth          don't round off hands, neck and shoulders
+  --remove NAME,...    leave out these materials and everything made of them (can be repeated)
   --texture-size N     largest texture (default 1024)
   --no-backfaces       don't add back faces for two-sided cloth/hair
   --keep-hidden        keep skin that is covered by clothes exactly as it is (may clip through)
@@ -40,6 +43,9 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(o.max_texture.is_power_of_two() && (64..=8192).contains(&o.max_texture), "--texture-size must be a power of two from 64 to 8192");
             }
             "--no-backfaces" => o.backfaces = false,
+            "--no-reduce" => o.reduce = false,
+            "--no-smooth" => o.smooth = false,
+            "--remove" => places.extend(val()?.split(',').map(|n| (Place::Remove, n.to_string()))),
             "--keep-hidden" => o.remove_hidden = false,
             "--keep-mouth" => o.remove_mouth = false,
             "--own" => places.push((Place::Own, val()?)),
@@ -76,7 +82,7 @@ fn run() -> anyhow::Result<()> {
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
     let name = name.unwrap_or_else(|| if m.title.is_ascii() && !m.title.is_empty() { m.title.clone() } else { stem.into_owned() });
     let out = files.get(1).map_or_else(|| input.parent().unwrap_or(".".as_ref()).to_path_buf(), Into::into);
-    let path = dae::export(&m, &out, &name)?;
+    let path = dae::export(&m, &out, &name).map_err(|e| if m.tower_verts > convert::TOWER_MAX_VERTS { anyhow::anyhow!("{e} Nothing was exported. Try --remove or --no-backfaces, or leave out --no-reduce.") } else { e })?;
     if let Some(p) = preview {
         let mut sheet = image::RgbaImage::from_pixel(460 * 5, 1240, image::Rgba([60, 64, 72, 255]));
         let tri_mat = m.mesh.tri_mat();
@@ -95,7 +101,7 @@ fn run() -> anyhow::Result<()> {
         sheet.save(p)?;
     }
     println!("{}", dae::instructions(&m, &name));
-    println!("source: {} vertices, {} triangles; {} covered triangles removed; mouth inside removed: {}; doubles merged: {}; simplified: {}; bone length error: {:.5}%", m.source_verts, m.source_tris, m.hidden_tris, m.mouth_removed, m.doubles, m.simplified, m.length_error * 100.0);
+    println!("source: {} vertices, {} triangles; {} covered triangles removed; mouth inside removed: {}; doubles merged: {}; hair thinned: {}; simplified: {}; vertices added to smooth: {}; bone length error: {:.5}%", m.source_verts, m.source_tris, m.hidden_tris, m.mouth_removed, m.doubles, m.thinned, m.simplified, m.smoothed, m.length_error * 100.0);
     println!("wrote {}", path.display());
     Ok(())
 }
