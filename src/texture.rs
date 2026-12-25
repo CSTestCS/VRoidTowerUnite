@@ -9,6 +9,8 @@ pub struct OutMaterial {
     pub name: String,
     /// The Transparency mode to pick in Tower's metadata editor.
     pub mode: &'static str,
+    /// The user made something in it see-through.
+    pub faded: bool,
     pub cutoff: f32,
     pub diffuse: RgbaImage,
     pub normal: Option<RgbaImage>,
@@ -28,6 +30,11 @@ pub enum Place {
     Remove,
 }
 pub type Arrangement = BTreeMap<usize, Place>;
+
+/// How see-through the user wants a VRM material to be, in percent. No entry: as it is.
+pub type SeeThrough = BTreeMap<usize, u8>;
+/// Beyond this there is hardly anything left to see; removing the part is the better choice.
+pub const MAX_SEE_THROUGH: u8 = 90;
 
 pub fn group_name(g: u8) -> String {
     format!("Group {}", (b'A' + g % 26) as char)
@@ -58,12 +65,14 @@ pub fn parts(vrm: &Vrm, used: &BTreeSet<usize>) -> Vec<Part> {
 }
 
 /// Tower materials an arrangement needs at the very least.
-pub fn slots(vrm: &Vrm, used: &BTreeSet<usize>, a: &Arrangement) -> usize {
+pub fn slots(vrm: &Vrm, used: &BTreeSet<usize>, a: &Arrangement, see: &SeeThrough) -> usize {
     let mut parts = parts(vrm, used);
     parts.retain(|p| a.get(&p.ids[0]) != Some(&Place::Remove));
     let own = parts.iter().filter(|p| a.get(&p.ids[0]) == Some(&Place::Own)).count();
     let groups: BTreeSet<_> = parts.iter().filter_map(|p| a.get(&p.ids[0]).filter(|x| **x != Place::Own)).collect();
-    own + groups.len() + parts.iter().any(|p| !a.contains_key(&p.ids[0])) as usize
+    // What is made see-through can't share with solid parts unless the user groups them.
+    let auto = |clear| parts.iter().any(|p| !a.contains_key(&p.ids[0]) && see.contains_key(&p.ids[0]) == clear);
+    own + groups.len() + auto(true) as usize + auto(false) as usize
 }
 
 /// One distinct look; several VRM materials can share it.
@@ -73,6 +82,10 @@ struct Unit {
     ids: Vec<usize>,
     place: Option<Place>,
     class: Alpha,
+    /// Its texture's alpha means nothing.
+    solid: bool,
+    /// See-through by this factor because the user wants it to be.
+    fade: Option<f32>,
     normal: Option<usize>,
     lo: [f32; 2],
     hi: [f32; 2],
@@ -140,7 +153,8 @@ fn to_srgb(c: f32) -> f32 {
 }
 
 /// The material's texture with its colour tint baked in.
-fn baked(vrm: &Vrm, m: Option<&Material>, solid: bool) -> RgbaImage {
+fn baked(vrm: &Vrm, u: &Unit) -> RgbaImage {
+    let m = vrm.materials.get(u.mat);
     let color = m.map_or([1.0; 4], |m| m.color);
     let src = m.and_then(|m| m.base_image).and_then(|i| vrm.images[i].as_ref());
     let mut img = src.cloned().unwrap_or_else(|| RgbaImage::from_pixel(16, 16, Rgba([255; 4])));
@@ -153,7 +167,8 @@ fn baked(vrm: &Vrm, m: Option<&Material>, solid: bool) -> RgbaImage {
         .collect();
     for p in img.pixels_mut() {
         (0..3).for_each(|k| p[k] = lut[k][p[k] as usize]);
-        p[3] = if solid { 255 } else { (p[3] as f32 * color[3].clamp(0.0, 1.0)) as u8 };
+        let a = if u.solid { 255.0 } else { p[3] as f32 * color[3].clamp(0.0, 1.0) };
+        p[3] = (a * u.fade.unwrap_or(1.0)) as u8;
     }
     img
 }
@@ -199,6 +214,7 @@ pub fn build(
     normals: bool,
     flip_green: bool,
     arrange: &Arrangement,
+    see: &SeeThrough,
     notes: &mut Vec<String>,
 ) -> Result<(Vec<OutMaterial>, Vec<usize>)> {
     // 1. Collapse materials that look identical once shaders are out of the picture.
@@ -237,10 +253,10 @@ pub fn build(
             !*flat.entry(*i).or_insert_with(|| vrm.images[*i].as_ref().is_none_or(is_flat))
         });
         let class = mat.map_or(Alpha::Opaque, |m| m.alpha);
-        let key = (mat.and_then(|m| m.base_image), normal, mat.map_or([0; 4], |m| m.color.map(f32::to_bits)), class, arrange.get(&m).map(|p| (*p, mat.map(|m| m.name.as_str()))));
+        let key = (mat.and_then(|m| m.base_image), normal, mat.map_or([0; 4], |m| m.color.map(f32::to_bits)), class, see.get(&m), arrange.get(&m).map(|p| (*p, mat.map(|m| m.name.as_str()))));
         let name = mat.map_or("Material".to_string(), |m| m.name.clone());
         let u = *by_key.entry(key).or_insert_with(|| {
-            units.push(Unit { mat: m, names: vec![], ids: vec![], place: arrange.get(&m).copied(), class, normal, lo: [f32::MAX; 2], hi: [f32::MIN; 2] });
+            units.push(Unit { mat: m, names: vec![], ids: vec![], place: arrange.get(&m).copied(), class, solid: false, fade: see.get(&m).map(|p| 1.0 - (*p).min(MAX_SEE_THROUGH) as f32 / 100.0), normal, lo: [f32::MAX; 2], hi: [f32::MIN; 2] });
             units.len() - 1
         });
         units[u].names.push(name);
@@ -255,6 +271,10 @@ pub fn build(
             if h[1] <= h[2] * 2 {
                 u.class = Alpha::Mask;
             }
+        }
+        u.solid = u.class == Alpha::Opaque;
+        if u.fade.is_some() {
+            u.class = Alpha::Blend;
         }
     }
     for t in mesh.tris {
@@ -288,7 +308,8 @@ pub fn build(
     let first_group = groups.len();
     groups.extend(chosen.into_values());
     let auto: Vec<usize> = (0..units.len()).filter(|&i| units[i].place.is_none()).collect();
-    if groups.len() + !auto.is_empty() as usize > max_materials {
+    let kinds = [true, false].iter().filter(|c| auto.iter().any(|&i| units[i].fade.is_some() == **c)).count();
+    if groups.len() + kinds > max_materials {
         bail!("this arrangement needs more than Tower's {max_materials} materials; put some parts together in a group");
     }
     let room = max_materials - groups.len();
@@ -298,12 +319,33 @@ pub fn build(
     }
     let auto = if auto.len() > room && room == 1 { vec![] } else { auto };
     let mut excess = auto.len().saturating_sub(room);
+    // Normally solid parts are merged first. With parts made see-through, go by size alone, or
+    // those would take up all the room.
+    let faded = auto.iter().any(|&i| units[i].fade.is_some());
+    let mut shared: BTreeSet<usize> = BTreeSet::new();
+    if faded && excess > 0 {
+        let mut c = auto.clone();
+        c.sort_by(|a, b| texels(&units[*a]).total_cmp(&texels(&units[*b])));
+        for i in c {
+            if excess > 0 {
+                // The first of its kind only opens an atlas.
+                excess -= shared.iter().any(|&j| is_blend(j) == is_blend(i)) as usize;
+                shared.insert(i);
+            }
+        }
+    }
     for blend in [false, true] {
         let mut c: Vec<usize> = auto.iter().copied().filter(|&i| is_blend(i) == blend).collect();
         c.sort_by(|a, b| texels(&units[*a]).total_cmp(&texels(&units[*b])));
-        let k = if excess > 0 { (excess + 1).min(c.len()) } else { 0 };
+        let k = if faded {
+            c.iter().filter(|i| shared.contains(i)).count()
+        } else if excess > 0 {
+            (excess + 1).min(c.len())
+        } else {
+            0
+        };
         if k > 1 {
-            excess -= k - 1;
+            excess = excess.saturating_sub(k - 1);
             groups.push(c.drain(..k).collect());
         }
         groups.extend(c.into_iter().map(|u| vec![u]));
@@ -311,6 +353,13 @@ pub fn build(
     // One material has one transparency mode. Shading everything as see-through would look far
     // worse than a hard edge on the see-through part.
     for g in &groups {
+        if let Some(&clear) = g.iter().find(|&&u| units[u].fade.is_some()) {
+            // Asked for, so here the see-through part wins.
+            if g.iter().any(|&u| units[u].class != Alpha::Blend) {
+                notes.push(format!("{} is see-through, so everything grouped with it is drawn without shading too. Put it on its own to avoid that.", short_name(&units[clear].names[0])));
+            }
+            continue;
+        }
         if g.iter().any(|&u| units[u].class == Alpha::Blend) && g.iter().any(|&u| units[u].class != Alpha::Blend) {
             for &u in g.iter().filter(|&&u| units[u].class == Alpha::Blend) {
                 notes.push(format!("{} is see-through but shares a material with solid parts, so it gets hard edges. Put it on its own to keep it see-through.", clean(&units[u].names[0])));
@@ -328,7 +377,6 @@ pub fn build(
     let mut place: HashMap<usize, (usize, Option<[f32; 4]>)> = HashMap::new(); // unit -> (material, uv scale/offset)
     for (gi, g) in groups.iter().enumerate() {
         let class = g.iter().map(|&u| units[u].class).max().unwrap();
-        let solid = |u: &Unit| u.class == Alpha::Opaque;
         let mode = match class {
             Alpha::Opaque => "None",
             Alpha::Mask => "Masked",
@@ -350,7 +398,7 @@ pub fn build(
         let (diffuse, normal);
         if g.len() == 1 {
             let u = &units[g[0]];
-            diffuse = square(baked(vrm, vrm.materials.get(u.mat), solid(u)), max_size);
+            diffuse = square(baked(vrm, u), max_size);
             normal = get_normal(u).map(|n| square(n, max_size));
             place.insert(g[0], (out.len(), None));
         } else {
@@ -413,7 +461,7 @@ pub fn build(
                         }
                     }
                 };
-                blit(&baked(vrm, vrm.materials.get(u.mat), solid(u)), &mut d);
+                blit(&baked(vrm, u), &mut d);
                 if let (Some(nm), Some(src)) = (nm.as_mut(), get_normal(u)) {
                     blit(&src, nm);
                 }
@@ -435,10 +483,11 @@ pub fn build(
         out.push(OutMaterial {
             name,
             mode,
+            faded: g.iter().any(|&u| units[u].fade.is_some()),
             cutoff: match class {
                 Alpha::Opaque => 0.0,
                 Alpha::Mask => 0.333, // Unreal's default clip value
-                Alpha::Blend => 0.08,
+                Alpha::Blend => 0.08 * g.iter().filter_map(|&u| units[u].fade).fold(1.0, f32::min),
             },
             diffuse,
             normal,

@@ -2,7 +2,7 @@
 use glam::DVec3;
 use serde_json::{Value, json};
 use vroid2tower::convert::{Mesh, Model, Options, POSES, convert, tower_count};
-use vroid2tower::texture::Place;
+use vroid2tower::texture::{self, Place};
 use vroid2tower::{dae, rig_data::BONES};
 
 struct Spec {
@@ -367,7 +367,7 @@ fn skin_under_cloth(gap: impl Fn(f64, f64) -> f64, cloth_bone: usize) -> (Vec<DV
         }
     }
     let n = pos.len();
-    let s = vroid2tower::layers::Surface { pos: &pos, normal: &vec![-DVec3::Y; n], uv: &vec![[0.2, 0.2]; n], weights: &weights, mat: &mat, tris: &tris, keep: &vec![false; n] };
+    let s = vroid2tower::layers::Surface { pos: &pos, normal: &vec![-DVec3::Y; n], uv: &vec![[0.2, 0.2]; n], weights: &weights, mat: &mat, tris: &tris, keep: &vec![false; n], clear: &[] };
     let l = vroid2tower::layers::find(&vrm, &s);
     (pos, tris, skin_tris, l)
 }
@@ -581,4 +581,86 @@ fn smoothing_rounds_off_without_gaps_or_moving_anything() {
         assert!(m.weights.iter().all(|w| (w.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-9));
     }
     assert_eq!(run(10_000, true).2, 0, "nothing is pushed into a layer above");
+}
+
+/// Material 0 is a set of small shapes on the bones; 1 to 24 are strips of a sheet.
+fn see_through(places: &[(usize, Place)], see: &[(usize, u8)]) -> anyhow::Result<Model> {
+    let o = Options { arrange: places.iter().copied().collect(), see_through: see.iter().copied().collect(), ..Default::default() };
+    convert(&avatar(&Spec { materials: 25, grid: 30, ..Default::default() }), &o)
+}
+
+#[test]
+fn chosen_transparency_ends_up_in_the_texture() {
+    let with = |m: &Model, i: usize| m.materials.iter().position(|t| t.source_ids.contains(&i)).unwrap();
+    // Alpha of the texture where the model uses it.
+    let alpha = |m: &Model, i: usize| {
+        let t = &m.materials[with(m, i)].diffuse;
+        let uv = (0..m.mesh.pos.len()).filter(|&v| m.mesh.src[v] == i).map(|v| m.mesh.uv[v]);
+        uv.map(|uv| vroid2tower::render::texel(t, uv)[3]).max().unwrap()
+    };
+    let m = see_through(&[(3, Place::Own)], &[(3, 60), (5, 25)]).unwrap();
+    check(&m);
+    for (i, percent) in [(3, 60), (5, 25)] {
+        assert_eq!(m.materials[with(&m, i)].mode, "Translucent");
+        assert!((alpha(&m, i) as f64 - 255.0 * (100 - percent) as f64 / 100.0).abs() < 3.0, "{i}: {}", alpha(&m, i));
+    }
+    // Solid parts are never pulled along, and stay solid.
+    for i in [1, 2, 4, 6] {
+        assert_ne!(m.materials[with(&m, i)].mode, "Translucent");
+        assert!(alpha(&m, i) > 250);
+    }
+    // Unless the user asks for that.
+    let m = see_through(&[(3, Place::Group(0)), (4, Place::Group(0))], &[(3, 60)]).unwrap();
+    assert_eq!((with(&m, 3), m.materials[with(&m, 3)].mode), (with(&m, 4), "Translucent"));
+    assert!(alpha(&m, 4) > 250 && alpha(&m, 3) < 110);
+    assert!(m.notes.iter().any(|n| n.contains("without shading too")));
+}
+
+#[test]
+fn see_through_parts_count_towards_the_material_limit() {
+    let own: Vec<_> = (1..=9).map(|i| (i, Place::Own)).collect();
+    let used = (0..25).collect();
+    let vrm = vroid2tower::vrm::load(&avatar(&Spec { materials: 25, grid: 30, ..Default::default() })).unwrap();
+    for (see, slots) in [(vec![(3, 50)], 10), (vec![(12, 50)], 11)] {
+        assert_eq!(texture::slots(&vrm, &used, &own.iter().copied().collect(), &see.iter().copied().collect()), slots);
+        assert_eq!(see_through(&own, &see).is_ok(), slots <= 10);
+    }
+    for places in [&own[..8], &[]] {
+        check(&see_through(places, &[(12, 50), (13, 20)]).unwrap());
+    }
+}
+
+#[test]
+fn skin_stays_under_see_through_cloth() {
+    let vrm = vroid2tower::vrm::load(&avatar(&Spec::default())).unwrap();
+    let (mut pos, mut mat, mut tris) = (vec![], vec![], vec![]);
+    for layer in 0..2u32 {
+        for i in 0..441u32 {
+            pos.push(DVec3::new((i % 21) as f64, layer as f64 * -0.07, (i / 21) as f64));
+            mat.push(layer as usize);
+            if i % 21 < 20 && i / 21 < 20 {
+                let a = layer * 441 + i;
+                tris.extend([[a, a + 1, a + 22], [a, a + 22, a + 21]]);
+            }
+        }
+    }
+    let n = pos.len();
+    let run = |clear: &[bool]| vroid2tower::layers::find(&vrm, &vroid2tower::layers::Surface { pos: &pos, normal: &vec![-DVec3::Y; n], uv: &vec![[0.2, 0.2]; n], weights: &vec![vec![(1, 1.0)]; n], mat: &mat, tris: &tris, keep: &vec![false; n], clear });
+    assert!(run(&[false, false]).hidden.contains(&true));
+    let l = run(&[false, true]);
+    assert!(!l.hidden.contains(&true) && l.tuck.iter().all(|t| *t == DVec3::ZERO));
+    assert!(l.touching.iter().all(|t| *t), "but nothing may be pushed through it");
+}
+
+#[test]
+fn preview_blends_what_is_see_through() {
+    // A red sheet behind a half see-through green one, seen from the front.
+    let quad = |y: f64| [[-5.0, y, 0.0], [5.0, y, 0.0], [5.0, y, 10.0], [-5.0, y, 10.0]].map(DVec3::from);
+    let pos: Vec<DVec3> = quad(1.0).into_iter().chain(quad(-1.0)).collect();
+    let tex = [[200, 0, 0, 255], [0, 200, 0, 128]].map(|c| image::RgbaImage::from_pixel(1, 1, image::Rgba(c)));
+    let s = vroid2tower::render::Scene { pos: &pos, uv: &[[0.5; 2]; 8], tris: &[[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], mat: &[0, 0, 1, 1], textures: &tex, cutoff: &[0.0, 0.05] };
+    let see = |clear: &[bool]| *vroid2tower::render::shade(&s, &[-DVec3::Y; 8], clear, |_| false, 0.0, 0.0, 1.0, 40, 40).get_pixel(20, 20);
+    let c = see(&[false, true]);
+    assert!((80..110).contains(&c[0]) && (95..105).contains(&c[1]) && c[3] == 255, "{c:?}");
+    assert_eq!(see(&[false, false])[0], 0);
 }

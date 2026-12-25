@@ -41,6 +41,16 @@ In Tower Unite, effects such as glow or shine apply to a whole material. The sam
 
 Point at a row to highlight that part on the avatar. Choices that would go over the limit are greyed out.
 
+## Making parts see-through
+
+The percentage next to each part under **Materials** makes it see-through, up to 90%. Tower Unite only lets you pick a
+Transparency mode; how see-through something is comes from its texture, so the app writes it there. In Tower, set such a
+material to **Translucent**, as listed after the export.
+
+- What is underneath, such as skin under a sheer dress, is kept instead of being removed as hidden.
+- Tower draws Translucent materials without shading, and may get the order wrong where several overlap.
+- Solid parts never end up in the same material, unless you put them in the same group.
+
 ## Spring bones
 
 Hair and skirts **do not swing** in Tower Unite. The [official guide](https://www.towerunite.com/guides/wk_creatingcharacters_v3.html)
@@ -52,7 +62,7 @@ Facial expressions, MToon shading and outlines are not carried over either.
 ## Command line
 
 `vroid2tower-cli.exe avatar.vrm [output folder]` does the same thing. Run it with `--help` for options, including `--preview sheet.png`.
-To arrange materials: `--list-materials`, then for example `--remove Socks --own Tops --group Shoes,Bottoms`.
+To arrange materials: `--list-materials`, then for example `--remove Socks --own Tops --group Shoes,Bottoms --see-through Skirt=40`.
 
 ## Build
 

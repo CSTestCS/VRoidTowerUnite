@@ -40,6 +40,8 @@ pub struct Surface<'a> {
     pub tris: &'a [[u32; 3]],
     /// Vertices to leave alone (the face and everything on the head).
     pub keep: &'a [bool],
+    /// Per source material: made see-through by the user, so it hides nothing.
+    pub clear: &'a [bool],
 }
 
 pub struct Layers {
@@ -58,6 +60,8 @@ struct Sample {
     pos: DVec3,
     /// Covering triangle and its distance along the normal (negative: this layer sticks out).
     hits: Vec<(usize, f64)>,
+    /// See-through layers right next to it.
+    veils: Vec<usize>,
 }
 
 fn cell(p: DVec3) -> IVec3 {
@@ -140,7 +144,8 @@ fn closest(c: &[DVec3; 3], p: DVec3) -> (DVec3, DVec3) {
 
 /// Small copies of the avatar's textures, good enough to tell solid from cut out. One extra
 /// solid entry at the end stands for "no material".
-pub fn masks(vrm: &Vrm) -> (Vec<RgbaImage>, Vec<f32>) {
+/// Materials marked in `clear` come out invisible.
+pub fn masks(vrm: &Vrm, clear: &[bool]) -> (Vec<RgbaImage>, Vec<f32>) {
     let blank = RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
     let images: Vec<RgbaImage> = vrm
         .materials
@@ -151,7 +156,7 @@ pub fn masks(vrm: &Vrm) -> (Vec<RgbaImage>, Vec<f32>) {
         })
         .chain([blank.clone()])
         .collect();
-    let cutoff: Vec<f32> = vrm.materials.iter().map(|x| if x.alpha == Alpha::Blend { 0.05 } else { x.cutoff.min(0.99) }).chain([0.0]).collect();
+    let cutoff: Vec<f32> = vrm.materials.iter().enumerate().map(|(i, x)| if clear.get(i) == Some(&true) { 2.0 } else if x.alpha == Alpha::Blend { 0.05 } else { x.cutoff.min(0.99) }).chain([0.0]).collect();
     (images, cutoff)
 }
 
@@ -159,7 +164,7 @@ pub fn masks(vrm: &Vrm) -> (Vec<RgbaImage>, Vec<f32>) {
 /// something out opens a view deeper into the model (rather than onto the layer that covers
 /// it), it is needed after all.
 fn reveal(vrm: &Vrm, m: &Surface, piece: &[usize], hidden: &mut [bool]) {
-    let (images, cutoff) = masks(vrm);
+    let (images, cutoff) = masks(vrm, m.clear);
     let mat_of = |t: &[u32; 3]| m.mat[t[0] as usize].min(vrm.materials.len());
     let all: Vec<usize> = m.tris.iter().map(mat_of).collect();
     let kept_ids: Vec<usize> = (0..m.tris.len()).filter(|&t| !hidden[t]).collect();
@@ -235,6 +240,7 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
     let bary = |c: &[DVec3; 3], f: DVec3, h: DVec3| {
         DVec3::new((c[2] - c[1]).cross(h - c[1]).dot(f), (c[0] - c[2]).cross(h - c[2]).dot(f), (c[1] - c[0]).cross(h - c[0]).dot(f)) / f.length_squared()
     };
+    let clear = |t: usize| m.clear.get(m.mat[m.tris[t][0] as usize]) == Some(&true);
     let look = |t: usize, out: &mut Vec<Sample>| {
         let tri = m.tris[t].map(|i| i as usize);
         let q = corners(t);
@@ -246,7 +252,7 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
                 let w = w * 0.98 + DVec3::splat(0.02 / 3.0);
                 let p = q[0] * w.x + q[1] * w.y + q[2] * w.z;
                 let nrm = (m.normal[tri[0]] * w.x + m.normal[tri[1]] * w.y + m.normal[tri[2]] * w.z).normalize_or_zero();
-                let mut hits = Vec::new();
+                let (mut hits, mut veils) = (Vec::new(), Vec::new());
                 let around = grid.get(&cell(p)).map_or(&[][..], |v| v);
                 for &o in around.iter().filter(|&&o| piece[o] != piece[t]) {
                     let c = corners(o);
@@ -262,7 +268,11 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
                     let h = p + nrm * s;
                     let v = bary(&c, f, h);
                     if v.min_element() >= -1e-3 && solid(o, v) && shared(m, &m.tris[t], w, &m.tris[o], v) >= TOGETHER {
-                        hits.push((o, s));
+                        if !clear(o) {
+                            hits.push((o, s));
+                        } else if s.abs() < 1.0 {
+                            veils.push(o);
+                        }
                     }
                 }
                 if hits.is_empty() {
@@ -279,13 +289,13 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
                         let gap = q.distance(p);
                         let up = (q - p).dot(f);
                         // Straight above or below the cloth, not beside its hem.
-                        if gap < best && up.abs() >= 0.6 * gap * len && solid(o, v) && shared(m, &m.tris[t], w, &m.tris[o], v) >= TOGETHER {
+                        if gap < best && !clear(o) && up.abs() >= 0.6 * gap * len && solid(o, v) && shared(m, &m.tris[t], w, &m.tris[o], v) >= TOGETHER {
                             best = gap;
                             hits = vec![(o, if up < 0.0 { -gap } else { gap })];
                         }
                     }
                 }
-                out.push(Sample { tri: t, pos: p, hits });
+                out.push(Sample { tri: t, pos: p, hits, veils });
             }
         }
     };
@@ -325,6 +335,12 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
             if d.abs() < 1.0 {
                 m.tris[s.tri].iter().chain(&m.tris[o]).for_each(|&i| stacked[i as usize] = true);
             }
+        }
+    }
+
+    for s in &samples {
+        for &o in &s.veils {
+            m.tris[s.tri].iter().chain(&m.tris[o]).for_each(|&i| stacked[i as usize] = true);
         }
     }
 
@@ -397,6 +413,11 @@ pub fn find(vrm: &Vrm, m: &Surface) -> Layers {
             if d.abs() < 1.0 && !hidden[o] {
                 m.tris[s.tri].iter().chain(&m.tris[o]).for_each(|&i| touching[i as usize] = true);
             }
+        }
+    }
+    for s in samples.iter().filter(|s| !hidden[s.tri]) {
+        for &o in s.veils.iter().filter(|o| !hidden[**o]) {
+            m.tris[s.tri].iter().chain(&m.tris[o]).for_each(|&i| touching[i as usize] = true);
         }
     }
     Layers { hidden, tuck, stacked, touching }

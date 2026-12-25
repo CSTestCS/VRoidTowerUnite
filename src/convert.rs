@@ -3,7 +3,7 @@ use crate::layers::{self, Surface};
 use crate::render::{self, Scene, View};
 use crate::rig::{self, Bone};
 use crate::smooth;
-use crate::texture::{self, Arrangement, OutMaterial, Place, UvMesh};
+use crate::texture::{self, Arrangement, OutMaterial, Place, SeeThrough, UvMesh};
 use crate::vrm::{self, Alpha, Vrm};
 use anyhow::{Result, bail};
 use glam::{DMat3, DVec3};
@@ -29,6 +29,8 @@ pub struct Options {
     pub remove_mouth: bool,
     /// Which materials to remove, keep apart or put together.
     pub arrange: Arrangement,
+    /// Which materials to make see-through.
+    pub see_through: SeeThrough,
     pub normal_maps: bool,
     pub flip_green: bool,
     pub forearm_twist: bool,
@@ -46,6 +48,7 @@ impl Default for Options {
             remove_hidden: true,
             remove_mouth: true,
             arrange: Arrangement::new(),
+            see_through: SeeThrough::new(),
             normal_maps: true,
             flip_green: true,
             forearm_twist: false,
@@ -232,7 +235,7 @@ pub fn used_materials(v: &Vrm, opt: &Options) -> BTreeSet<usize> {
 
 /// Whether one can look into the mouth from outside.
 fn mouth_open(v: &Vrm, m: &Mesh, src_mat: &[usize], inside: &[bool]) -> bool {
-    let (images, cutoff) = crate::layers::masks(v);
+    let (images, cutoff) = crate::layers::masks(v, &[]);
     let mat: Vec<usize> = m.tris.iter().map(|t| src_mat[t[0] as usize].min(v.materials.len())).collect();
     let s = Scene { pos: &m.pos, uv: &m.uv, tris: &m.tris, mat: &mat, textures: &images, cutoff: &cutoff };
     let spots: Vec<DVec3> = m.tris.iter().zip(inside).filter(|x| *x.1).flat_map(|x| x.0.map(|i| m.pos[i as usize])).collect();
@@ -335,6 +338,9 @@ fn visible_backs(m: &Mesh, tris: &[[u32; 3]], double: &[bool], mats: &[OutMateri
     let images: Vec<image::RgbaImage> = textures.iter().map(|t| image::imageops::thumbnail(&t.diffuse, 256.min(t.diffuse.width()), 256.min(t.diffuse.height()))).collect();
     let cutoff: Vec<f32> = mats.iter().map(|m| m.cutoff).collect();
     let s = Scene { pos: &m.pos, uv: &m.uv, tris, mat: &tri_mat, textures: &images, cutoff: &cutoff };
+    // Once more without what the user made see-through: backs can be seen through those.
+    let solid: Vec<f32> = mats.iter().map(|m| if m.faded { 2.0 } else { m.cutoff }).collect();
+    let behind = (solid != cutoff).then_some(Scene { cutoff: &solid, ..s });
     let (lo, hi) = render::bounds(&m.pos);
     let views: Vec<(f64, f64)> = [-80f64, -50.0, -20.0, 10.0, 45.0, 80.0]
         .iter()
@@ -346,7 +352,7 @@ fn visible_backs(m: &Mesh, tris: &[[u32; 3]], double: &[bool], mats: &[OutMateri
         let jobs: Vec<_> = views
             .chunks(views.len().div_ceil(threads))
             .map(|vs| {
-                let s = &s;
+                let (s, behind) = (&s, &behind);
                 sc.spawn(move || {
                     let mut h = vec![0u32; s.tris.len()];
                     for (yaw, pitch) in vs {
@@ -357,7 +363,9 @@ fn visible_backs(m: &Mesh, tris: &[[u32; 3]], double: &[bool], mats: &[OutMateri
                             w: 700,
                             h: 700,
                         };
-                        render::rasterise(s, &v, |t| double[t], |_, t, back, _| h[t] += back as u32);
+                        for s in [Some(s), behind.as_ref()].into_iter().flatten() {
+                            render::rasterise(s, &v, |t| double[t], |_, t, back, _| h[t] += back as u32);
+                        }
                     }
                     h
                 })
@@ -453,7 +461,8 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     }
     // Hair is one big stack of strands that all move with the head: nothing to gain there.
     let keep: Vec<bool> = m.pos.iter().zip(&m.weights).map(|(p, w)| locked_pos.contains(&key(*p)) || w.iter().any(|x| Some(x.0) == head && x.1 > 0.5)).collect();
-    let found = layers::find(v, &Surface { pos: &m.pos, normal: &m.normal, uv: &m.uv, weights: &m.weights, mat: &src_mat, tris: &m.tris, keep: &keep });
+    let clear: Vec<bool> = (0..v.materials.len()).map(|i| opt.see_through.contains_key(&i)).collect();
+    let found = layers::find(v, &Surface { pos: &m.pos, normal: &m.normal, uv: &m.uv, weights: &m.weights, mat: &src_mat, tris: &m.tris, keep: &keep, clear: &clear });
     let mut hidden_tris = 0;
     if opt.remove_hidden {
         hidden_tris = found.hidden.iter().filter(|x| **x).count();
@@ -472,6 +481,7 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
         opt.normal_maps,
         opt.flip_green,
         &opt.arrange,
+        &opt.see_through,
         &mut notes,
     )?;
     m.src = src_mat.clone();
@@ -589,14 +599,16 @@ pub fn build(v: &Vrm, opt: &Options) -> Result<Model> {
     m.compact();
     let tower_verts = tower_count(&m, &m.tris);
 
-    let see_through: Vec<&str> = v
+    let mut see_through: Vec<String> = v
         .materials
         .iter()
-        .filter(|x| x.alpha == Alpha::Blend && materials.iter().any(|o| o.mode == "Translucent" && o.sources.contains(&x.name)))
-        .map(|x| x.name.as_str())
+        .enumerate()
+        .filter(|(i, x)| (x.alpha == Alpha::Blend || clear[*i]) && materials.iter().any(|o| o.mode == "Translucent" && o.source_ids.contains(i)))
+        .map(|(_, x)| texture::short_name(&x.name))
         .collect();
+    see_through.dedup();
     if !see_through.is_empty() {
-        notes.push(format!("See-through parts ({}) need the Translucent mode, which Tower draws without shading.", see_through.join(", ")));
+        notes.push(format!("See-through parts ({}) need the Translucent mode, which Tower draws without shading. Where several overlap, it may draw them in the wrong order.", see_through.join(", ")));
     }
     let springs_kept = fit.bones.iter().filter(|b| b.name.starts_with("spring_")).count();
     let (lo, hi) = render::bounds(&m.pos);

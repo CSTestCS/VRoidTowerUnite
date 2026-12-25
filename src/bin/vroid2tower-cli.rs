@@ -14,6 +14,7 @@ const USAGE: &str = "usage: vroid2tower-cli <avatar.vrm> [output folder] [option
   --keep-mouth         keep the inside of the mouth
   --own NAME           give the material whose name contains NAME a Tower material of its own
   --group NAME,NAME... put these materials together, apart from the others (both can be repeated)
+  --see-through NAME=PERCENT   make a material see-through, 1 to 90 (can be repeated)
   --list-materials     show the names of the avatar's materials and stop
   --no-normal-maps     don't export normal maps
   --opengl-normals     keep the green channel of normal maps as it is
@@ -32,6 +33,7 @@ fn run() -> anyhow::Result<()> {
     let mut o = Options::default();
     let (mut files, mut name, mut preview) = (vec![], None, None);
     let (mut places, mut groups, mut list) = (vec![], 0, false);
+    let mut see = vec![];
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         let mut val = || a.next().ok_or_else(|| anyhow::anyhow!("{x} needs a value"));
@@ -54,6 +56,12 @@ fn run() -> anyhow::Result<()> {
                 places.extend(names.split(',').map(|n| (Place::Group(groups), n.to_string())));
                 groups += 1;
             }
+            "--see-through" => {
+                let x = val()?;
+                let p = x.rsplit_once('=').and_then(|(n, p)| Some((n.to_string(), p.trim_end_matches('%').parse::<u8>().ok()?)));
+                let (n, p) = p.filter(|p| (1..=texture::MAX_SEE_THROUGH).contains(&p.1)).ok_or_else(|| anyhow::anyhow!("--see-through needs NAME=PERCENT with 1 to {}", texture::MAX_SEE_THROUGH))?;
+                see.push((n, p));
+            }
             "--list-materials" => list = true,
             "--no-normal-maps" => o.normal_maps = false,
             "--opengl-normals" => o.flip_green = false,
@@ -73,10 +81,16 @@ fn run() -> anyhow::Result<()> {
         parts.iter().for_each(|p| println!("{}", p.name));
         return Ok(());
     }
-    for (place, name) in places {
+    let find = |name: &str| -> anyhow::Result<Vec<usize>> {
         let found: Vec<_> = parts.iter().filter(|p| p.name.to_lowercase().contains(&name.trim().to_lowercase())).collect();
         anyhow::ensure!(!found.is_empty() && !name.trim().is_empty(), "no material is called '{name}'; see --list-materials");
-        o.arrange.extend(found.iter().flat_map(|p| &p.ids).map(|i| (*i, place)));
+        Ok(found.iter().flat_map(|p| p.ids.clone()).collect())
+    };
+    for (place, name) in places {
+        o.arrange.extend(find(&name)?.into_iter().map(|i| (i, place)));
+    }
+    for (name, percent) in see {
+        o.see_through.extend(find(&name)?.into_iter().map(|i| (i, percent)));
     }
     let m = convert::build(&v, &o)?;
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
@@ -87,6 +101,7 @@ fn run() -> anyhow::Result<()> {
         let mut sheet = image::RgbaImage::from_pixel(460 * 5, 1240, image::Rgba([60, 64, 72, 255]));
         let tri_mat = m.mesh.tri_mat();
         let tex: Vec<_> = m.materials.iter().map(|t| t.diffuse.clone()).collect();
+        let clear: Vec<_> = m.materials.iter().map(|t| t.mode == "Translucent").collect();
         let cut: Vec<_> = m.materials.iter().map(|t| t.cutoff).collect();
         for (i, (pose, _)) in POSES.iter().enumerate() {
             let (pos, nrm) = m.posed(*pose, 0.2);
@@ -94,7 +109,7 @@ fn run() -> anyhow::Result<()> {
             for (row, yaw, pitch, zoom) in [(0, 0.35, 0.05, 1.0), (1, 2.6, -0.3, if i == 0 { 4.5 } else { 1.0 })] {
                 let yaw = if row == 1 && i == 0 { 0.2 } else { yaw };
                 let pitch = if row == 1 && i == 0 { 0.0 } else { pitch };
-                let im = render::shade(&s, &nrm, |_| false, yaw, pitch, zoom, 460, 620);
+                let im = render::shade(&s, &nrm, &clear, |_| false, yaw, pitch, zoom, 460, 620);
                 image::imageops::overlay(&mut sheet, &im, 460 * i as i64, 620 * row);
             }
         }

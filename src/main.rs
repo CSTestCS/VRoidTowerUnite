@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use vroid2tower::convert::{self, Model, Options, POSES, Pose, TOWER_MAX_MATERIALS, TOWER_MAX_VERTS};
-use vroid2tower::texture::{self, Arrangement, Part, Place};
+use vroid2tower::texture::{self, Arrangement, Part, Place, SeeThrough};
 use vroid2tower::{dae, render, vrm};
 
 const WARN: Color32 = Color32::from_rgb(235, 180, 80);
@@ -16,6 +16,7 @@ struct Ready {
     model: Model,
     textures: Vec<image::RgbaImage>,
     cutoff: Vec<f32>,
+    clear: Vec<bool>,
     tri_mat: Vec<usize>,
 }
 
@@ -145,6 +146,7 @@ impl App {
                     Ok(Arc::new(Ready {
                         textures: model.materials.iter().map(|m| m.diffuse.clone()).collect(),
                         cutoff: model.materials.iter().map(|m| m.cutoff).collect(),
+                        clear: model.materials.iter().map(|m| m.mode == "Translucent").collect(),
                         tri_mat: model.mesh.tri_mat(),
                         model,
                     }))
@@ -163,6 +165,7 @@ impl App {
                     let names = |v: &vrm::Vrm| v.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
                     if self.vrm.as_ref().is_none_or(|old| names(old) != names(&v)) {
                         self.options.arrange = Arrangement::new();
+                        self.options.see_through = SeeThrough::new();
                     }
                     self.thumbs = v.materials.iter().map(|m| self.thumb(&v, m)).collect();
                     self.vrm = Some(v);
@@ -222,7 +225,7 @@ impl App {
                 textures: &r.textures,
                 cutoff: &r.cutoff,
             };
-            Msg::Frame(s, render::shade(&scene, &nrm, |t| marked.contains(&r.model.mesh.src[r.model.mesh.tris[t][0] as usize]), s.yaw, s.pitch, s.zoom, s.size[0], s.size[1]))
+            Msg::Frame(s, render::shade(&scene, &nrm, &r.clear, |t| marked.contains(&r.model.mesh.src[r.model.mesh.tris[t][0] as usize]), s.yaw, s.pitch, s.zoom, s.size[0], s.size[1]))
         });
     }
 
@@ -265,9 +268,10 @@ impl App {
         let Some(v) = self.vrm.clone() else { return };
         let parts = self.parts.clone();
         let used = convert::used_materials(&v, &self.options);
-        ui.label(RichText::new(format!("Tower allows {TOWER_MAX_MATERIALS} materials, and effects like glow or shine apply to a whole one. Keep a part on its own, or group parts that should look alike. The rest is arranged automatically. Untick a part to remove it from the avatar. Point at a row to see the part.")).weak());
-        if ui.add_enabled(!self.options.arrange.is_empty(), egui::Button::new("Reset")).clicked() {
+        ui.label(RichText::new(format!("Tower allows {TOWER_MAX_MATERIALS} materials, and effects like glow or shine apply to a whole one. Keep a part on its own, or group parts that should look alike. The rest is arranged automatically. Untick a part to remove it from the avatar. The percentage makes it see-through: drag it, or click to type. Point at a row to see the part.")).weak());
+        if ui.add_enabled(!(self.options.arrange.is_empty() && self.options.see_through.is_empty()), egui::Button::new("Reset")).clicked() {
             self.options.arrange.clear();
+            self.options.see_through.clear();
         }
         let mut mark = None;
         for (i, p) in parts.iter().enumerate() {
@@ -293,11 +297,19 @@ impl App {
                         None => a.remove(id),
                     };
                 }
-                let fits = texture::slots(&v, &used, &a) <= TOWER_MAX_MATERIALS;
+                let fits = texture::slots(&v, &used, &a, &self.options.see_through) <= TOWER_MAX_MATERIALS;
                 (a, fits)
             };
             let full = format!("All {TOWER_MAX_MATERIALS} materials are taken. Free one by grouping parts.");
             let mut chosen = None;
+            let mut see = self.options.see_through.get(&p.ids[0]).copied().unwrap_or(0);
+            let was = see;
+            // See-through parts can't share with solid ones, so this can take one more material.
+            let see_fits = see > 0 || {
+                let mut s = self.options.see_through.clone();
+                s.extend(p.ids.iter().map(|i| (*i, 50)));
+                texture::slots(&v, &used, &self.options.arrange, &s) <= TOWER_MAX_MATERIALS
+            };
             let row = ui.horizontal(|ui| {
                 ui.set_min_height(28.0);
                 let removed = now == Some(Place::Remove);
@@ -319,6 +331,11 @@ impl App {
                     ui.label(RichText::new(label(now)).weak());
                     return;
                 }
+                ui.add_enabled_ui(see_fits, |ui| {
+                    ui.add_sized([48.0, 24.0], egui::DragValue::new(&mut see).range(0..=texture::MAX_SEE_THROUGH).suffix("%").speed(0.5).update_while_editing(false))
+                        .on_hover_text("How see-through this part is. Saved in its texture; choose Translucent for it in Tower. Tower draws such parts without shading.")
+                        .on_disabled_hover_text(&full);
+                });
                 egui::ComboBox::from_id_salt(("place", i)).width(104.0).selected_text(label(now)).show_ui(ui, |ui| {
                     for c in choices {
                         let (a, fits) = with(c);
@@ -330,6 +347,14 @@ impl App {
                     }
                 });
             });
+            if see != was {
+                for id in &p.ids {
+                    match see {
+                        0 => self.options.see_through.remove(id),
+                        _ => self.options.see_through.insert(*id, see),
+                    };
+                }
+            }
             if let Some(a) = chosen {
                 self.options.arrange = a;
             }
@@ -495,7 +520,7 @@ impl eframe::App for App {
         {
             self.load(p);
         }
-        egui::Panel::left("side").exact_size(350.0).resizable(false).show(ui, |ui| {
+        egui::Panel::left("side").exact_size(400.0).resizable(false).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.sidebar(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
@@ -509,7 +534,7 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1040.0, 760.0]).with_min_inner_size([760.0, 520.0]).with_icon(icon).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1090.0, 760.0]).with_min_inner_size([760.0, 520.0]).with_icon(icon).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("VRoid to Tower Unite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

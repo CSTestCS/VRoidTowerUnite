@@ -174,6 +174,9 @@ pub fn instructions(m: &Model, name: &str) -> String {
     for t in &m.materials {
         let _ = writeln!(o, "  {:<34} Transparency: {:<12} (from {})", t.name, t.mode, t.sources.join(", "));
     }
+    if m.materials.iter().any(|t| t.mode == "Translucent") {
+        o.push_str("  How see-through a Translucent material is comes from its texture. With any other mode it\n  looks solid or disappears.\n");
+    }
     let _ = write!(
         o,
         "\nMODEL\n  Vertices {} / 30000 (about, as Tower counts them; {} in the file), triangles {}, materials {} / 10, height {:.0} cm\n",
